@@ -84,7 +84,7 @@ IQ file ───────►│  └─ FileSource  (replay, tests)      │
 ✓ cmd/rtlamr2ha/            main: --config, signal handling, wiring (MQTT not yet; --replay as source)
 ✓ internal/config/          load + validate config (add-on options.json / standalone YAML)
 ✓ internal/sdr/             Source interface, FileSource (replay)
-  internal/sdr/usb/         USBSource (cgo + librtlsdr), behind a build tag
+✓ internal/sdr/usb/         dongle Source: librtlsdr read_async (cgo); cgo-free builds report "no USB"
 ✓ internal/decode/          wrapper: protocol selection, tuning, cross-block dedupe, Message → Reading
 ✓ internal/decode/rtlamr/   vendored upstream rtlamr v0.9.7 decoders (see its README; do not edit)
 ✓ internal/meter/           Reading type, protocol names, Format (format_number)
@@ -155,6 +155,21 @@ kill `rtl_tcp`. In-process you cannot kill a blocked C call, so **design recover
   Supervisor/Docker restarts the container. A round that heard a meter resets the count. A
   source that does not return within `StopTimeout` (10 s) of being cancelled is **wedged**:
   fatal at once. A clean crash beats a silent hang.
+- **Implemented (#7, not yet run on hardware):** `internal/sdr/usb`. The librtlsdr calls sit
+  behind a small `device` interface (`rtlsdr_cgo.go`). The Go logic (`usb.go`) is tested with a
+  fake device: tuning order, block assembly from uneven USB transfers, the 5 s no-samples
+  error, a vanished device, and `cancel_async` not returning (→ `ErrWedged`, device left
+  open). The C callback only copies and does a non-blocking send (drops are counted), because
+  blocking it would block `cancel_async`. Without hardware, CI checks that the real librtlsdr
+  finds no device and that the C trampoline → `//export` → `cgo.Handle` path works.
+  **With a dongle**, run the hardware test:
+  `scripts/dev env RTLSDR_HARDWARE=1 go test -v -run TestHardware ./internal/sdr/usb/`.
+  At startup the CLI lists the dongles and waits up to 30 s for `device_id` to appear. Not done
+  yet: USB reset (`libusb_reset_device`) between restarts. Add it only after it is seen to be
+  needed on hardware.
+- cgo layout rule: the file with `//export` (`callback_cgo.go`) may only *declare* C
+  functions, so the trampoline is defined in `rtlsdr_cgo.go`. Never add a `.c` file: it breaks
+  `CGO_ENABLED=0` builds.
 - **The USB source's own job:** return an error when no *samples* arrive for a few seconds
   (stuck USB read; the rtl_tcp client used 5 s). Then the pipeline restarts it. Inside one
   `Run`, it may also try to recover in place: re-tune → close/reopen → USB reset
@@ -342,6 +357,9 @@ scripts/dev go vet ./...
 scripts/dev golangci-lint run           # lint (config in .golangci.yml)
 scripts/dev govulncheck ./...
 
+# With an RTL-SDR plugged in (scripts/dev passes /dev/bus/usb through)
+scripts/dev env RTLSDR_HARDWARE=1 go test -v -run TestHardware ./internal/sdr/usb/
+
 # Packages that need no hardware must also build and test without cgo:
 scripts/dev env CGO_ENABLED=0 go test ./internal/config ./internal/ha ./internal/meter ./internal/mqtt
 
@@ -468,11 +486,9 @@ Every increment is its own PR, merged when CI is green.
   give-up, and wedged-receiver detection. Plus `Decoder.Reset` and the ID 0 guard.
 
 - #6: `--record` (raw capture + metadata) for bug reports and golden tests.
+- #7: `internal/sdr/usb`: the dongle source. Tested with a fake device plus the real librtlsdr
+  without a dongle. **Not yet run against hardware** (`TestHardware`, see above).
 
 **Next, in order:**
-1. `internal/sdr/usb` (cgo + librtlsdr). It needs a dongle on the dev host for anything beyond
-   compiling. The wedged-USB recovery design above applies. Until then, the binary runs only
-   with `--replay`.
-2. `addon/` packaging, multi-arch build, user-facing README/DOCS.
-
-Everything that can be built and tested without a dongle is done.
+1. `addon/` packaging, multi-arch build, user-facing README/DOCS.
+2. On hardware: `TestHardware`, then a real end-to-end run. Add a USB reset only if needed.

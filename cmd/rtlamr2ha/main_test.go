@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/allangood/rtlamr2ha/internal/config"
 	"github.com/allangood/rtlamr2ha/internal/mqtt/mqtttest"
+	"github.com/allangood/rtlamr2ha/internal/sdr/usb"
 	"github.com/allangood/rtlamr2ha/internal/supervisor"
 	"github.com/allangood/rtlamr2ha/internal/testfiles"
 )
@@ -28,15 +30,16 @@ func writeConfig(t *testing.T, name, content string) string {
 	return path
 }
 
-// noEnv: no Supervisor, so configs must name their broker.
-var noEnv = config.Deps{Getenv: func(string) string { return "" }}
+// noEnv: no Supervisor (configs must name their broker), and no waiting for
+// a dongle.
+var noEnv = env{Config: config.Deps{Getenv: func(string) string { return "" }}}
 
-func runCmd(t *testing.T, deps config.Deps, args ...string) (int, string, string) {
+func runCmd(t *testing.T, e env, args ...string) (int, string, string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	var stdout, stderr bytes.Buffer
-	code := run(ctx, args, &stdout, &stderr, deps)
+	code := run(ctx, args, &stdout, &stderr, e)
 	return code, stdout.String(), stderr.String()
 }
 
@@ -111,12 +114,12 @@ func TestAddonUsesSupervisorBroker(t *testing.T) {
 		"mqtt": {"base_topic": "rtlamr"},
 		"meters": [{"id": 70123456, "protocol": "scm+", "name": "water"}]
 	}`)
-	deps := config.Deps{
+	deps := env{Config: config.Deps{
 		Getenv: func(k string) string { return map[string]string{supervisor.TokenEnv: "tok"}[k] },
 		Supervisor: func(context.Context) (supervisor.MQTTService, error) {
 			return supervisor.MQTTService{Host: host, Port: portNum, Username: "addons", Password: "pw"}, nil
 		},
-	}
+	}}
 	code, _, errOut := runCmd(t, deps, "--config", cfg, "--replay", capture(t), "--symbol-length", "32")
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, errOut)
@@ -172,7 +175,7 @@ func TestErrors(t *testing.T) {
 	}{
 		{"invalid config", []string{"--config", bad, "--replay", "x"}, 2, "meters[0].protocol"},
 		{"missing config", []string{"--config", filepath.Join(t.TempDir(), "none.yaml")}, 2, "read config"},
-		{"no source", []string{"--config", good}, 1, "direct USB is not implemented yet"},
+		{"no dongle", []string{"--config", good}, 1, "no RTL-SDR dongle found"},
 		{"stray argument", []string{"--config", good, "extra"}, 2, "unexpected arguments"},
 		{"record seconds", []string{"--config", good, "--record", "x", "--record-seconds", "0"}, 2, "--record-seconds"},
 	}
@@ -289,5 +292,28 @@ func TestRecordLimit(t *testing.T) {
 	}
 	if info.Size() != 262144*2 {
 		t.Fatalf("recorded %d bytes, want exactly 1 s = %d", info.Size(), 262144*2)
+	}
+}
+
+func TestInterruptWhileWaitingForDongleIsClean(t *testing.T) {
+	if _, err := usb.ListDevices(); errors.Is(err, usb.ErrNotSupported) {
+		t.Skip("cgo-free build: no USB to wait for")
+	}
+	cfg := writeConfig(t, "c.yaml", "general: {listen_mode: true}\n")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan int, 1)
+	var stderr bytes.Buffer
+	go func() {
+		done <- run(ctx, []string{"--config", cfg}, &bytes.Buffer{}, &stderr, env{USBWait: time.Minute})
+	}()
+	time.Sleep(200 * time.Millisecond) // waiting for the dongle
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("exit %d after interrupt, want 0:\n%s", code, stderr.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("did not stop")
 	}
 }

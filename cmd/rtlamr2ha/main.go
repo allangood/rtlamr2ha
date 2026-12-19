@@ -1,9 +1,9 @@
 // Command rtlamr2ha receives utility meter transmissions with an RTL-SDR and
 // reports the readings.
 //
-// Readings are published to MQTT for Home Assistant (with discovery), or
-// only logged in listen mode. Direct USB access is not implemented yet:
-// samples come from an IQ file (--replay). See CLAUDE.md.
+// Samples come from the RTL-SDR dongle (general.device_id), or from an IQ
+// file with --replay. Readings are published to MQTT for Home Assistant
+// (with discovery), or only logged in listen mode. See CLAUDE.md.
 package main
 
 import (
@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/allangood/rtlamr2ha/internal/meter"
 	"github.com/allangood/rtlamr2ha/internal/mqtt"
 	"github.com/allangood/rtlamr2ha/internal/sdr"
+	"github.com/allangood/rtlamr2ha/internal/sdr/usb"
 )
 
 // version is set at build time with -ldflags "-X main.version=YYYY.M.D".
@@ -38,7 +40,7 @@ const symbolLength = 72
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr, config.Deps{})
+	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr, env{USBWait: defaultUSBWait})
 	stop()
 	os.Exit(code)
 }
@@ -83,7 +85,16 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	return o, nil
 }
 
-func run(ctx context.Context, args []string, stdout, stderr io.Writer, deps config.Deps) int {
+// env is what run depends on outside its arguments; tests replace it.
+type env struct {
+	Config  config.Deps
+	USBWait time.Duration // how long to wait for a dongle to appear at startup
+}
+
+// defaultUSBWait covers a dongle that enumerates a little after boot.
+const defaultUSBWait = 30 * time.Second
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer, e env) int {
 	opts, err := parseFlags(args, stderr)
 	if errors.Is(err, flag.ErrHelp) {
 		return 0
@@ -103,7 +114,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, deps conf
 			return 2
 		}
 	}
-	cfg, err := config.Load(ctx, path, deps)
+	cfg, err := config.Load(ctx, path, e.Config)
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err)
 		return 2
@@ -115,14 +126,18 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, deps conf
 	}
 	logger.Info("configuration loaded", slog.String("file", path), slog.Any("config", cfg))
 
-	if err := serve(ctx, cfg, opts, logger); err != nil {
+	if err := serve(ctx, cfg, opts, logger, e); err != nil {
+		if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+			logger.Info("stopped") // interrupted (SIGINT/SIGTERM): a normal shutdown
+			return 0
+		}
 		logger.Error("stopped", slog.Any("error", err))
 		return 1
 	}
 	return 0
 }
 
-func serve(ctx context.Context, cfg *config.Config, opts options, logger *slog.Logger) error {
+func serve(ctx context.Context, cfg *config.Config, opts options, logger *slog.Logger, e env) error {
 	listen := cfg.General.ListenMode
 	protocols := meter.ListenProtocols
 	var meters []app.MeterKey
@@ -146,10 +161,15 @@ func serve(ctx context.Context, cfg *config.Config, opts options, logger *slog.L
 		tuning.Gain = int32(*g * 10) // tenths of a dB
 	}
 
-	if opts.replay == "" {
-		return errors.New("no sample source: direct USB is not implemented yet, use --replay FILE")
+	var src sdr.Source
+	if opts.replay != "" {
+		src = &sdr.FileSource{Path: opts.replay, PadBytes: dec.FlushBytes()}
+	} else {
+		if err := waitForDongle(ctx, cfg.General.DeviceID, e.USBWait, logger); err != nil {
+			return err
+		}
+		src = &usb.Source{DeviceIndex: cfg.General.DeviceID, Logger: logger}
 	}
-	var src sdr.Source = &sdr.FileSource{Path: opts.replay, PadBytes: dec.FlushBytes()}
 
 	if opts.record != "" {
 		rec := &sdr.Recorder{
@@ -241,4 +261,41 @@ func logLevel(v string) slog.Level {
 		return slog.LevelError + 100
 	}
 	return slog.LevelInfo
+}
+
+// waitForDongle logs the dongles present and waits up to wait for the
+// configured one to appear.
+func waitForDongle(ctx context.Context, index int, wait time.Duration, logger *slog.Logger) error {
+	deadline := time.Now().Add(wait)
+	logged := false
+	for {
+		devices, err := usb.ListDevices()
+		if err != nil {
+			return err // no USB support in this build
+		}
+		if len(devices) > index {
+			for _, d := range devices {
+				logger.Info("RTL-SDR found", slog.Int("device_id", d.Index), slog.String("name", d.Name),
+					slog.String("manufacturer", d.Manufacturer), slog.String("product", d.Product),
+					slog.String("serial", d.Serial), slog.Bool("selected", d.Index == index))
+			}
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			if len(devices) == 0 {
+				return usb.ErrNoDevice
+			}
+			return fmt.Errorf("RTL-SDR device_id %d not found: %d dongle(s) present (device_id counts from 0)",
+				index, len(devices))
+		}
+		if !logged {
+			logger.Warn("waiting for the RTL-SDR dongle", slog.Int("device_id", index), slog.Duration("up_to", wait))
+			logged = true
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
 }

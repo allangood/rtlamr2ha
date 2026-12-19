@@ -45,7 +45,7 @@ jobs:
       # Reconnect, supervision and other timing behavior: repeat to surface
       # flakiness early.
       - name: Timing-sensitive tests, repeated
-        run: scripts/dev go test -race -count=5 ./internal/mqtt/ ./internal/app/
+        run: scripts/dev go test -race -count=5 ./internal/mqtt/ ./internal/app/ ./internal/sdr/usb/
 
       - name: Build without cgo
         run: scripts/dev env CGO_ENABLED=0 go build -o /tmp/rtlamr2ha ./cmd/rtlamr2ha
