@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Create (or refresh) the local testdata/iq folder: test captures plus
+# golden-test references from upstream rtlamr. testdata/ is not in git, so run
+# this after a fresh clone. Runs INSIDE the dev container:
+#
+#   scripts/dev scripts/golden-reference
+#
+# For each testdata/iq/<name>.bin listed below, serves the file over rtl_tcp
+# (tools/iqserve) to the upstream rtlamr binary and stores its decoded
+# messages in testdata/iq/<name>.<rtlamr-version>.jsonl (Time/Offset/Length
+# stripped, since they vary per run). Non-JSON lines are skipped: v0.9.5
+# prints a stray debug line to stdout.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+PROTOCOLS="scm,scm+,idm,netidm,r900,r900bcd"
+
+# Real capture shipped with upstream rtlamr (assets/sample.bin), pinned to the
+# vendored commit and checked against a known hash.
+UPSTREAM_COMMIT=a33b1e6c1ff5285037aec1e7681db5c2ae5319f9
+UPSTREAM_SAMPLE=testdata/iq/scm_cl78_upstream_sample.bin
+UPSTREAM_SHA256=541668790710efd3610b3fb1f1c6e6c4e6e4c1704590413517d402c7c083860c
+
+mkdir -p testdata/iq
+if ! echo "$UPSTREAM_SHA256  $UPSTREAM_SAMPLE" | sha256sum -c --status 2>/dev/null; then
+  echo "downloading upstream rtlamr sample capture ..."
+  curl -fsSL -o "$UPSTREAM_SAMPLE.tmp" \
+    "https://raw.githubusercontent.com/bemasher/rtlamr/$UPSTREAM_COMMIT/assets/sample.bin"
+  echo "$UPSTREAM_SHA256  $UPSTREAM_SAMPLE.tmp" | sha256sum -c --quiet
+  mv "$UPSTREAM_SAMPLE.tmp" "$UPSTREAM_SAMPLE"
+fi
+PORT=12345
+
+go build -o /tmp/iqserve ./tools/iqserve
+go build -o /tmp/iqsynth ./tools/iqsynth
+
+# Synthetic captures are generated, not committed by hand.
+/tmp/iqsynth -chiplength 72 -o testdata/iq/synth_mixed_cl72.bin
+/tmp/iqsynth -chiplength 32 -o testdata/iq/synth_mixed_cl32.bin
+
+reference() { # <name> <chip length> <rtlamr binary> <suffix>
+  local name=$1 cl=$2 bin=$3 suffix=$4
+  /tmp/iqserve -file "testdata/iq/$name.bin" -listen "127.0.0.1:$PORT" 2>/dev/null &
+  local pid=$!
+  sleep 0.5
+  # rtlamr exits non-zero when iqserve closes the stream; that is expected.
+  timeout 60 "$bin" -server "127.0.0.1:$PORT" -format json -symbollength "$cl" \
+      -msgtype "$PROTOCOLS" 2>/dev/null \
+    | jq -R -c 'fromjson? | del(.Time, .Offset, .Length)' > "testdata/iq/$name.$suffix.jsonl" || true
+  kill $pid 2>/dev/null || true
+  wait $pid 2>/dev/null || true
+  echo "$name ($suffix): $(wc -l < "testdata/iq/$name.$suffix.jsonl") messages"
+}
+
+for name_cl in synth_mixed_cl72:72 synth_mixed_cl32:32; do
+  name=${name_cl%:*} cl=${name_cl#*:}
+  reference "$name" "$cl" rtlamr rtlamr-v0.9.7
+  reference "$name" "$cl" rtlamr-v0.9.5 rtlamr-v0.9.5
+done

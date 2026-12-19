@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Same container as local development (see CLAUDE.md).
+      DEV_ENGINE: docker
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build dev image
+        run: scripts/dev build
+
+      # testdata/ is not in git: download the upstream sample, regenerate the
+      # synthetic captures and the upstream rtlamr references.
+      - name: Create test data
+        run: scripts/dev scripts/golden-reference
+
+      - name: Vet
+        run: scripts/dev go vet ./...
+
+      - name: Lint
+        run: scripts/dev golangci-lint run ./...
+
+      - name: Test
+        run: scripts/dev go test -race -count=1 ./...
+
+      - name: Build without cgo
+        run: scripts/dev env CGO_ENABLED=0 go build -o /tmp/rtlamr2ha ./cmd/rtlamr2ha

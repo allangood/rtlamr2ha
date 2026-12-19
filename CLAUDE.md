@@ -1,0 +1,387 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project Overview
+
+**rtlamr2ha** is a single Go binary that reads utility meters (electric, gas, water) over the air
+with an RTL-SDR dongle and publishes the readings to Home Assistant through MQTT.
+
+It replaces a three-process stack with one process:
+
+| Old stack (`../rtlamr2mqtt`)          | rtlamr2ha                                         |
+|---------------------------------------|---------------------------------------------------|
+| `rtl_tcp` (C, librtlsdr) — USB → TCP  | `internal/sdr` — opens the dongle in-process      |
+| `rtlamr` (Go) — TCP IQ → JSON lines   | `internal/decode` — decoders called as a library  |
+| `rtlamr2mqtt` (Python) — parse → MQTT | `internal/mqtt` + `internal/ha` — typed readings → MQTT |
+
+**This is a redesign, not a translation.** Do not port the Python app's subprocess management,
+stdout parsing, `stdbuf`, ready-pattern detection, process-group killing, or `tickle_rtl_tcp`.
+Those exist only because the old pieces were separate programs. Data flows through typed Go
+values and channels from the USB samples to the MQTT publish.
+
+It must run as:
+1. A **Home Assistant add-on** (primary target), amd64 and aarch64
+2. A **standalone Docker container**
+3. A **bare binary** (systemd or Raspberry Pi), which comes almost free with Go
+
+## Reference Project
+
+The old implementation is at `../rtlamr2mqtt` (Python, see its `CLAUDE.md`). Read it for
+**behavior and lessons learned**, not structure. Key files:
+
+- `rtlamr2mqtt-addon/app/helpers/config.py`: config fields, defaults, Supervisor MQTT discovery
+- `rtlamr2mqtt-addon/app/helpers/ha_messages.py`: HA discovery payload (must match exactly)
+- `rtlamr2mqtt-addon/app/mqtt_publisher.py`: topics, LWT, re-discovery rules
+- `rtlamr2mqtt-addon/app/meter_reader.py`: sleep cycle, watchdog, recovery paths
+- `rtlamr2mqtt-addon/app/helpers/read_output.py`: `format_number` semantics
+- `rtlamr2mqtt-addon/config.yaml`: add-on options schema
+- `docs/ideas/2026-11-05-go-single-binary.md`: original design notes for this project
+
+Upstream sources to vendor or study:
+- rtlamr: https://github.com/bemasher/rtlamr. Vendor **v0.9.7**. It has decoder fixes (IDM
+  copy bug, SCM+ struct tag) and float32 DSP that the v0.9.5 shipped by rtlamr2mqtt lacks.
+  Upstream is active again, so watch for new fixes.
+- librtlsdr: https://gitea.osmocom.org/sdr/rtl-sdr (pin **v2.0.3**, the version the old stack ships)
+
+## License
+
+**AGPL-3.0** (see `LICENSE`). rtlamr is AGPL-3.0 and librtlsdr is GPL-2.0+, both compatible.
+Vendored code keeps its upstream copyright headers. Credit both projects in the README.
+
+## Architecture
+
+```
+                ┌──────────── internal/sdr ────────────┐
+RTL-SDR (USB) ─►│ Source interface                     │
+                │  ├─ USBSource   (cgo + librtlsdr)    │
+remote rtl_tcp ►│  └─ TCPSource   (rtl_tcp protocol)   │
+                └──────────────┬───────────────────────┘
+                               │ IQ sample blocks (chan)
+                ┌──────────────▼─── internal/decode ───┐
+                │ protocol registry: scm, scm+, idm,   │
+                │ netidm, r900, r900bcd                │
+                └──────────────┬───────────────────────┘
+                               │ meter.Reading (chan)
+                ┌──────────────▼─── internal/app ──────┐
+                │ filter by meter ID · dedupe          │
+                │ listen mode · sleep cycle · watchdog │
+                └──────────────┬───────────────────────┘
+                               │ meter.Reading (chan)
+                ┌──────────────▼─── internal/mqtt ─────┐
+                │ connect/LWT/reconnect · discovery    │
+                │ (internal/ha payloads) · state/attrs │
+                └──────────────────────────────────────┘
+```
+
+### Layout (✓ = exists)
+
+```
+✓ cmd/rtlamr2ha/            main: flags, signal handling, wiring (config/MQTT not yet)
+  internal/config/          load + validate config (add-on options.json / standalone YAML)
+✓ internal/sdr/             Source interface, FileSource (replay)
+✓ internal/sdr/rtltcp/      rtl_tcp protocol + client Source; rtltcptest/ = fake server
+  internal/sdr/usb/         USBSource (cgo + librtlsdr), behind a build tag
+✓ internal/decode/          wrapper: protocol selection, tuning, cross-block dedupe, Message → Reading
+✓ internal/decode/rtlamr/   vendored upstream rtlamr v0.9.7 decoders (see its README; do not edit)
+✓ internal/meter/           Reading type, protocol names, Format (format_number)
+✓ internal/app/             Pipeline: source → decoder → (protocol, ID) filter → unique → readings
+✓ internal/iqsynth/         synthetic IQ captures with chosen field values, for every protocol
+  internal/ha/              HA discovery payload builders (pure functions, no I/O)
+  internal/mqtt/            broker client, publish logic
+  internal/supervisor/      HA Supervisor API client (MQTT service discovery)
+✓ tools/iqserve/            serve an IQ file over rtl_tcp (feeds upstream rtlamr for references)
+✓ tools/iqsynth/            write the synthetic golden captures
+✓ testdata/iq/              captures + upstream rtlamr references; LOCAL ONLY, not in git
+  addon/                    HA add-on files: config.yaml, Dockerfile, DOCS.md, icon
+```
+
+Keep `internal/decode` and `internal/sdr` free of MQTT and HA knowledge. The decoder layer must
+be reusable for a `--record` / `--replay` workflow and for future sinks.
+
+### Core design rules
+
+- **One `context.Context` tree.** `main` creates a root context cancelled on SIGTERM/SIGINT.
+  Every goroutine takes a context and exits when it is cancelled. Use `errgroup` to run the
+  pipeline stages so one fatal error stops all of them.
+- **Channels between stages, bounded.** When the reading channel is full, drop the **oldest**
+  reading and log a warning (same as the old app). Never block the SDR read loop on MQTT.
+- **Typed readings.** Each decoder returns a common `meter.Reading` struct:
+  `MeterID string`, `Protocol string`, `Consumption uint64`, `Time time.Time`, plus
+  `Attributes map[string]any` for protocol-specific fields. This removes the Python
+  `METER_ID_KEYS` / `CONSUMPTION_KEYS` guessing. Each decoder knows its own ID and consumption fields.
+- **Pluggable protocol registry.** A protocol declares its data rate, preamble, packet length,
+  center-frequency requirements, and a parse function. Adding a meter type means adding one
+  registry entry plus golden tests, without touching the pipeline. Today this is upstream's
+  `protocol.RegisterParser` registry. Our own protocols go in new packages that register the
+  same way, never inside `internal/decode/rtlamr/`.
+- **Meters are matched by (protocol, ID), never by ID alone.** IDM and NetIDM share a frame
+  format and CRC, so every IDM packet also decodes as a garbage NetIDM message and vice versa.
+  R900 and R900BCD both decode from every R900 packet. rtlamr2mqtt matched on ID only, so a
+  user with meters of both protocols got bogus second readings. `app.MeterKey` fixes this.
+- **Unique filter** (`unique`, default on, as rtlamr2mqtt always passed `-unique=true`):
+  drop a reading whose checksum equals the previous one for the same (protocol, ID). When the
+  sleep cycle exists, reset this state on every wake, because the old app restarted rtlamr
+  after each sleep, which cleared it.
+- **Graceful shutdown under 30s.** The add-on `timeout` is 30s. On shutdown: stop the SDR,
+  publish `offline` to `{base_topic}/status`, then disconnect from MQTT cleanly.
+
+### SDR source and the wedged-USB problem (highest risk)
+
+Most bug fixes in the Python project came from hung or failing dongles. Back then the fix was to
+kill `rtl_tcp`. In-process you cannot kill a blocked C call, so **design recovery in from day one**:
+
+- Read samples with `rtlsdr_read_async` on a dedicated goroutine. Pin it with
+  `runtime.LockOSThread` if needed. Stop it with `rtlsdr_cancel_async`.
+- **Watchdog** (`general.watchdog_timeout`, seconds, 0 = off). Two separate signals:
+  1. *No samples* for N seconds: the USB read is stuck. Cancel async, close the device,
+     reset USB, reopen.
+  2. *Samples flowing but no decoded readings* for N seconds: the receiver is likely detuned
+     or wedged. Re-tune (set frequency and sample rate again) or reopen the device.
+- Recovery ladder: re-tune → close/reopen → USB reset (`libusb_reset_device`) → reopen with
+  backoff `[2, 5, 10, 20, 30]`s. If every step fails, **exit non-zero** and let
+  Supervisor or Docker restart the container. A clean crash beats a silent hang.
+- After a USB reset the device can drop out of enumeration for a moment. Retry the lookup
+  for a few hundred ms before giving up (lesson from `usb_utils.reset_usb_device`).
+- If `rtlsdr_cancel_async` itself hangs past a deadline, log it and exit. Do not leak a stuck thread.
+- `TCPSource` (remote rtl_tcp) handles its own reconnects. It has no USB to reset, so it
+  re-sends the tune commands or reconnects instead.
+
+### Sleep cycle (`general.sleep_for`)
+
+When `sleep_for > 0`: once every configured meter has reported, close the SDR device, wait
+`sleep_for` seconds (cancellable by context), then reopen and tune. This replaces the old
+"kill both processes, restart, tickle" sequence. Listen mode forces `sleep_for = 0`.
+
+### Listen mode (`general.listen_mode`)
+
+Decode `meter.ListenProtocols` (scm, scm+, idm, r900, the same set as rtlamr `-msgtype=all`)
+with no ID filter. Log each newly seen (protocol, meter) once. Publish nothing. Its purpose is
+to help users find their meter IDs, so the log line must be easy to read. Known gap: a NetIDM
+meter shows up as `idm` with a garbage consumption, because the frames are identical.
+Improving this (for example decoding both and flagging the ambiguity) is an open follow-up.
+
+### Frequency planning
+
+rtlamr chooses one center frequency and sample rate that cover all enabled protocols. Keep that
+behavior: derive the tuning from the enabled protocols (configured meters, or all protocols in
+listen mode). `decode.New` does this. Sample rate = 32768 × chip length. Center frequency is the
+midpoint of the enabled protocols' frequencies (912.49 MHz when R900 at 912.38 MHz is mixed with
+the ERT protocols at 912.60 MHz). Upstream picks whichever protocol it registered last, which is
+random because it iterates a map. Do not assume one band forever. Protocols on other bands (for example wM-Bus at
+868 MHz) will need time-slicing or a second dongle later.
+
+## Compatibility Contract (drop-in for rtlamr2mqtt users)
+
+Users must be able to switch from rtlamr2mqtt without losing HA entities or history. **The MQTT
+output must be byte-compatible**, and golden tests on the JSON payloads enforce this.
+
+### Topics
+
+```
+{base_topic}/status                       "online" / "offline" (LWT payload "offline", qos 1, not retained)
+{base_topic}/{meter_id}/state             {"reading": "<formatted>", "lastseen": "<RFC3339 local, seconds>"}
+{base_topic}/{meter_id}/attributes        decoder raw fields + "protocol"
+{ha_autodiscovery_topic}/device/{meter_id}/config   HA device discovery payload
+```
+
+All publishes use qos 1 and are not retained (same as the old app).
+
+### Discovery payload
+
+Reproduce `ha_messages.meter_discover_payload` exactly: device block (`identifiers:
+["meter_<id>"]`, name, manufacturer default `RTLAMR2MQTT`, model default `Smart Meter`,
+serial_number), origin block, and two components, `<id>_reading` and `<id>_lastseen`, with the
+same `unique_id`s. Optional meter keys (`unit_of_measurement`, `icon`, `device_class`,
+`state_class`, `expire_after`, `force_update`) are merged into the reading component only when
+set. `state_class` defaults to `total_increasing`. The origin `name` and `support_url` may change
+to rtlamr2ha. `unique_id`s and `identifiers` must not change.
+
+### Discovery timing rules (each one fixed a real bug)
+
+- Publish discovery, then `online`, right after every (re)connect.
+- Subscribe to `ha_status_topic`. When HA publishes `online`, **wait 2 seconds** and then
+  re-publish discovery and `online`. HA drops discovery sent before it is ready.
+- Re-publish discovery every `mqtt.discovery_interval` seconds (default 300). This covers HA and
+  the broker restarting together, when the `online` message is missed.
+- Publish `online` before each state update.
+
+### Value formatting
+
+`format` (for example `"######.###"`): each `#` is one digit of the raw integer consumption,
+zero-padded on the left. If the number has more digits than placeholders, the integer part grows
+and the decimals stay in place. Without `format`, publish the raw integer. Port the existing test
+cases from `../rtlamr2mqtt/rtlamr2mqtt-addon/tests/test_read_output.py`.
+
+### Configuration
+
+Keep the rtlamr2mqtt config shape (`general`, `mqtt`, `meters`) so existing add-on options and
+YAML files load unchanged. Rules:
+
+- Config lookup order: `--config` flag, then `/data/options.json` (add-on), then `/etc/rtlamr2ha.yaml`.
+  Also accept `/etc/rtlamr2mqtt.yaml` as a fallback to ease migration.
+- If `mqtt.host` is unset and `SUPERVISOR_TOKEN` is present, get the broker from
+  `GET http://supervisor/services/mqtt` (host, port, username, password, ssl).
+- Meter IDs are **strings** internally, even though the config holds them as ints.
+- Validate at startup and fail fast with a clear message: no meters and no listen mode,
+  unknown protocol, negative watchdog, TLS files that do not exist.
+- `custom_parameters.rtltcp` / `.rtlamr` (free-form CLI strings) **are gone**. Replace the
+  options people actually used with typed fields under `general` (or an `sdr:` section):
+  `device_id` / device serial, `sample_rate`, `center_frequency`, `gain`, `ppm`, and a
+  `unique` dedupe toggle. If an old config contains `custom_parameters`, log a warning that names
+  the new fields. Do not fail on it.
+- `general.rtltcp_host`: unset means USB (default). Set means `TCPSource` to that remote rtl_tcp.
+
+## Development Environment: everything runs in a container
+
+**Never install tools on the host and never run `go`, linters or tests on the host.** All
+development happens in the dev container defined in `.devcontainer/Dockerfile`. Run every command
+through `scripts/dev`:
+
+```bash
+scripts/dev                         # interactive shell in the container
+scripts/dev <command...>            # run one command in the container
+scripts/dev build                   # force an image rebuild
+scripts/dev clean-cache             # drop the Go module/build cache volume
+```
+
+- On this machine `docker` is **rootless Podman** (5.x). `scripts/dev` detects Podman or Docker
+  and handles ownership, so files the container creates in the repo belong to the host user.
+- The image rebuilds automatically when `.devcontainer/Dockerfile` changes. To add a tool, edit
+  that Dockerfile with a pinned version. Do not install it in a running container or on the host.
+- The repo is mounted at `/workspace`. `../rtlamr2mqtt` is mounted **read-only** at
+  `/reference/rtlamr2mqtt`. Go caches live in the `rtlamr2ha-dev-cache` volume (`/cache`).
+- `/dev/bus/usb` is passed through when the host has it, for testing with a real dongle. The
+  current dev host has **no USB**, so hardware paths must be testable through fakes and IQ replay.
+- `.devcontainer/devcontainer.json` uses the same image for VS Code.
+
+What the image contains:
+
+| Tool | Version | Purpose |
+|---|---|---|
+| Go (cgo enabled) | 1.27 (trixie) | build/test |
+| librtlsdr (+ headers) | v2.0.3 from source | cgo `USBSource`; `rtl_tcp`, `rtl_test`, `rtl_sdr` for debugging and captures |
+| libusb-1.0 | distro | USB access, `libusb_reset_device` |
+| `rtlamr` / `rtlamr-v0.9.5` | v0.9.7 / v0.9.5 | golden-test reference output; parity checks against what users run today |
+| golangci-lint | v2.16.0 | lint |
+| gopls, dlv, goimports, gotestsum, govulncheck | pinned | editor, debugging, test output, vuln scan |
+| mosquitto, mosquitto_sub/pub | distro | MQTT end-to-end checks |
+
+## Commands
+
+All of these run through `scripts/dev`:
+
+```bash
+scripts/dev go build ./cmd/rtlamr2ha
+scripts/dev go test ./...
+scripts/dev go test ./internal/decode -run TestSCM -v     # single test
+scripts/dev go test -race ./...         # run before committing concurrency changes
+scripts/dev go vet ./...
+scripts/dev golangci-lint run           # lint (config in .golangci.yml)
+scripts/dev govulncheck ./...
+
+# Packages that need no hardware must also build and test without cgo:
+scripts/dev env CGO_ENABLED=0 go test ./internal/config ./internal/ha ./internal/meter ./internal/mqtt
+
+# Replay a recorded IQ file through the pipeline (no dongle needed); JSON lines on stdout
+scripts/dev go run ./cmd/rtlamr2ha --replay testdata/iq/synth_mixed_cl32.bin --symbol-length 32 \
+    --meter scm:17569243 --meter idm:33333333
+# No --meter = listen mode. --rtltcp HOST:PORT instead of --replay for a remote rtl_tcp.
+# Temporary flags until internal/config exists.
+
+# Create/refresh the local testdata/ folder (required after a fresh clone: it is not in git)
+scripts/dev scripts/golden-reference
+```
+
+The production/add-on image (`addon/Dockerfile`, multi-arch) is separate from the dev image.
+Build it with `docker build` on the host, which is allowed because it only invokes the
+container engine.
+
+Put the cgo USB source behind a build tag (for example `//go:build cgo`) so that pure-Go
+packages and their tests build without librtlsdr.
+
+## Testing
+
+Follow TDD. Every package except the cgo USB wrapper must be testable without hardware.
+
+- **Decoders: golden tests.** `testdata/iq/<name>.bin` captures, each with
+  `<name>.rtlamr-v0.9.7.jsonl` recorded from the **upstream rtlamr binary**. `tools/iqserve`
+  serves the file over rtl_tcp to that binary, and `scripts/golden-reference` regenerates
+  everything. `internal/decode` must match the reference exactly, compared as a multiset
+  because upstream's message order is not deterministic. Parity with rtlamr is the acceptance
+  bar. A `rtlamr-v0.9.5` reference is kept alongside to document what changes for upgrading
+  rtlamr2mqtt users. **Policy: no new protocol and no decoder change without real captures in
+  `testdata/`.** Details in `testdata/README.md`.
+- **`testdata/` is local only** (git-ignored, by the user's decision). `scripts/golden-reference`
+  rebuilds it from scratch: it downloads the upstream sample (pinned commit, SHA-256 checked)
+  and regenerates the synthetic captures and references deterministically. Tests locate files
+  through `internal/testfiles`, which fails with these instructions when a file is missing.
+  Real captures added later exist only on the machine that has them. Note them in
+  `testdata/README.md` and keep a copy outside the repo.
+- The v0.9.5 references are **not reproducible**: its IDM attribute corruption is a data race
+  and changes from run to run. Never assert on them. Only v0.9.7 references are test inputs.
+- **Synthetic captures** (`internal/iqsynth`) encode packets of every protocol with chosen
+  field values. Use them for pipeline tests and edge cases (block boundaries, end of stream,
+  repeats). They complement real captures but do not replace them: the synthesizer and the
+  decoder could share a misunderstanding of a protocol.
+- **Flushing:** a packet is only reported once the longest enabled packet length has passed
+  its preamble. Finite streams need `Decoder.FlushBytes()` of trailing silence
+  (`FileSource.PadBytes`). Tests that build their own streams must pad the same way.
+- **`--record` mode** writes raw IQ to a file so users can send captures for new or broken meters.
+  Build it early, because it feeds the golden tests.
+- **Pipeline:** drive `internal/app` with a fake `Source` (IQ file or synthetic) and a fake sink.
+  Test the sleep cycle, the watchdog triggers, drop-oldest backpressure and shutdown with
+  short timeouts. Inject a clock where timing matters. Avoid `time.Sleep` in tests.
+- **MQTT:** test payloads and topics as pure functions (golden JSON). Test connection behavior
+  (LWT, reconnect, re-discovery on `homeassistant/status = online`) against an in-process
+  broker (for example `mochi-mqtt/server`), not a mock.
+- **Config:** port the cases from `../rtlamr2mqtt/rtlamr2mqtt-addon/tests/test_config.py`,
+  including loading real add-on `options.json` files.
+- An end-to-end test with Docker Compose (Mosquitto + replay source) replaces the old shell-script mocks.
+
+## Code Style
+
+- Standard Go: `gofmt`/`goimports`, `golangci-lint` clean, idiomatic error wrapping
+  (`fmt.Errorf("open device %d: %w", idx, err)`).
+- Logging: `log/slog`. Use structured fields (`slog.String("meter_id", id)`), not formatted
+  strings. Map `general.verbosity` (`debug|info|warning|critical|none`) to slog levels.
+  **Never log MQTT passwords or tokens.**
+- Prefer the standard library. Each new dependency must be justified. Expected ones: an MQTT
+  client (`github.com/eclipse/paho.golang` with `autopaho`, behind a small interface),
+  `gopkg.in/yaml.v3`, `golang.org/x/sync/errgroup`.
+- No package-level mutable state. Pass dependencies explicitly. Any goroutine you start must
+  have an owner that waits for it to exit.
+- Keep vendored rtlamr code in its own directory, with a `README` that names the upstream
+  commit and lists every local change, so upstream fixes can still be merged.
+
+## Versioning
+
+Date-based `YYYY.M.D`, same as rtlamr2mqtt. Inject the version at build time with
+`-ldflags "-X main.version=..."` and mirror it in `addon/config.yaml`.
+
+## Open Decisions (resolve before the code they affect)
+
+1. **Static linking vs shipped `.so`** for librtlsdr and libusb in the add-on image, and the
+   cross-compilation approach (Docker buildx per arch vs `zig cc`).
+2. **HA REST API sink** (no broker needed), described in the design notes. Out of scope for v1.
+   Keep the publisher behind an interface so it can be added later.
+3. **Multiple dongles / multi-band** support. Out of scope for v1. Do not design it out.
+
+## Status and Next Steps
+
+**Done (no USB needed):** vendored rtlamr v0.9.7 decoders. Golden parity with the upstream
+binary for all six protocols at chip lengths 32 and 72, plus the real upstream SCM capture.
+`FileSource` and the rtl_tcp client `Source`. The `Pipeline` with (protocol, ID) filtering, the
+unique filter and drop-oldest backpressure. A CLI that prints readings as JSON lines.
+
+**Next, in order:**
+1. `internal/config`: rtlamr2mqtt-compatible config, which replaces the temporary CLI flags.
+2. `internal/ha` + `internal/mqtt`: discovery payloads and publishing (compatibility contract
+   above), tested against an in-process broker.
+3. Sleep cycle and watchdog in `internal/app`, using fake sources and an injected clock.
+4. `--record` mode.
+5. `internal/sdr/usb` (cgo + librtlsdr), which needs a dongle on the dev host for anything beyond
+   compiling. The wedged-USB recovery design above applies.
+6. `addon/` packaging, multi-arch build.
+
+The current dev host has no USB, so steps 1–4 come first.
