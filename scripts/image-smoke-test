@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# End-to-end test of a release image (built from ./Dockerfile): it replays a
+# synthetic capture and must publish Home Assistant discovery, the formatted
+# reading and "offline" to a real Mosquitto broker.
+#
+#   scripts/image-smoke-test IMAGE
+#
+# Runs on the host with Docker or Podman (DEV_ENGINE to force one); used by
+# CI on amd64 and arm64 runners. Containers and network are removed on exit.
+set -euo pipefail
+
+IMAGE=${1:?usage: scripts/image-smoke-test IMAGE}
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ENGINE="${DEV_ENGINE:-$(command -v podman >/dev/null 2>&1 && echo podman || echo docker)}"
+GO_IMAGE=docker.io/library/golang:1.27-trixie
+MQTT_IMAGE=docker.io/library/eclipse-mosquitto:2
+
+ID="rtlamr2ha-smoke-$$"
+WORK="$(mktemp -d)"
+# Readable by the containers' users: Docker runs them as other users than the
+# host's (Mosquitto as "mosquitto"), rootless Podman as the host user.
+chmod 755 "$WORK"
+cleanup() {
+  "$ENGINE" rm -f "$ID-mqtt" "$ID-sub" >/dev/null 2>&1 || true
+  "$ENGINE" network rm "$ID" >/dev/null 2>&1 || true
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+echo "== version"
+"$ENGINE" run --rm "$IMAGE" --version
+
+echo "== synthetic capture (tools/iqsynth, chip length 72)"
+"$ENGINE" run --rm -v "$ROOT:/src:ro" -v "$WORK:/out" -w /src -e GOFLAGS=-buildvcs=false \
+  -e GOCACHE=/tmp/gocache -e GOMODCACHE=/tmp/gomod \
+  "$GO_IMAGE" sh -c 'go run ./tools/iqsynth -chiplength 72 -o /out/capture.bin && chmod 644 /out/capture.bin'
+# (chmod inside: under Docker the file belongs to the container's root.)
+
+cat > "$WORK/mosquitto.conf" <<'EOF'
+listener 1883 0.0.0.0
+allow_anonymous true
+EOF
+cat > "$WORK/config.yaml" <<EOF
+mqtt: {host: $ID-mqtt, port: 1883}
+meters:
+  - {id: 70123456, protocol: scm+, name: Water, format: "#####.###"}
+  - {id: 17569243, protocol: scm, name: Electric}
+EOF
+chmod a+r "$WORK"/*.conf "$WORK"/*.yaml
+
+echo "== broker"
+"$ENGINE" network create "$ID" >/dev/null
+"$ENGINE" run -d --name "$ID-mqtt" --network "$ID" \
+  -v "$WORK/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro,Z" "$MQTT_IMAGE" >/dev/null
+for _ in $(seq 50); do
+  "$ENGINE" exec "$ID-mqtt" mosquitto_pub -h 127.0.0.1 -t ready -m 1 2>/dev/null && break
+  sleep 0.2
+done
+"$ENGINE" run -d --name "$ID-sub" --network "$ID" "$MQTT_IMAGE" \
+  mosquitto_sub -h "$ID-mqtt" -t 'rtlamr/#' -t 'homeassistant/#' -v >/dev/null
+sleep 1
+
+echo "== replay through the image"
+"$ENGINE" run --rm --network "$ID" \
+  -v "$WORK/config.yaml:/etc/rtlamr2ha.yaml:ro,Z" -v "$WORK/capture.bin:/capture.bin:ro,Z" \
+  "$IMAGE" --replay /capture.bin
+sleep 1
+
+out="$("$ENGINE" logs "$ID-sub")"
+echo "$out" | cut -c1-120
+echo "$out" | grep -q '^homeassistant/device/70123456/config ' || fail "no discovery for 70123456"
+echo "$out" | grep -q '^rtlamr/70123456/state {"reading":"00987.654",' || fail "no formatted state for 70123456"
+echo "$out" | grep -q '^rtlamr/17569243/state {"reading":101715,' || fail "no state for 17569243"
+echo "$out" | tail -n1 | grep -q '^rtlamr/status offline$' || fail "did not end with offline"
+echo "PASS"

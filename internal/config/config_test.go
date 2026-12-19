@@ -3,13 +3,17 @@ package config
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	yaml "go.yaml.in/yaml/v3"
 
 	"github.com/allangood/rtlamr2ha/internal/supervisor"
 )
@@ -403,5 +407,58 @@ func TestExampleConfigLoads(t *testing.T) {
 	}
 	if len(cfg.Meters) != 2 || cfg.Meters[0].Protocol != "scm+" || cfg.Meters[1].Protocol != "r900" {
 		t.Errorf("meters: %+v", cfg.Meters)
+	}
+}
+
+// The Home Assistant add-on's options schema (addon/config.yaml) and this
+// loader must agree: every key the add-on UI offers is understood, and the
+// add-on's default options load (once a meter is added).
+func TestAddonSchemaMatchesLoader(t *testing.T) {
+	b, err := os.ReadFile("../../addon/config.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var addon struct {
+		Options map[string]any `yaml:"options"`
+		Schema  struct {
+			General map[string]any   `yaml:"general"`
+			MQTT    map[string]any   `yaml:"mqtt"`
+			Meters  []map[string]any `yaml:"meters"`
+		} `yaml:"schema"`
+	}
+	if err := yaml.Unmarshal(b, &addon); err != nil {
+		t.Fatal(err)
+	}
+	obsolete := []string{"rtltcp_host", "custom_parameters"} // tolerated in old configs, never offered
+	check := func(section string, schema map[string]any, known []string) {
+		for k := range schema {
+			if !slices.Contains(known, k) || slices.Contains(obsolete, k) {
+				t.Errorf("add-on schema offers %s.%s, which the loader ignores", section, k)
+			}
+		}
+	}
+	check("general", addon.Schema.General, generalKeys)
+	check("mqtt", addon.Schema.MQTT, mqttKeys)
+	if len(addon.Schema.Meters) != 1 {
+		t.Fatalf("schema meters: %v", addon.Schema.Meters)
+	}
+	check("meters[]", addon.Schema.Meters[0], meterKeys)
+
+	// Default options as the Supervisor writes them, plus one meter.
+	opts := addon.Options
+	opts["meters"] = []any{map[string]any{"id": 12345678, "protocol": "scm", "name": "m"}}
+	j, err := json.Marshal(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deps := Deps{
+		Getenv: func(k string) string { return map[string]string{supervisor.TokenEnv: "tok"}[k] },
+		Supervisor: func(context.Context) (supervisor.MQTTService, error) {
+			return supervisor.MQTTService{Host: "core-mosquitto", Port: 1883}, nil
+		},
+	}
+	cfg := mustLoad(t, "options.json", string(j), deps)
+	if len(cfg.Warnings) != 0 {
+		t.Errorf("add-on defaults produce warnings: %v", cfg.Warnings)
 	}
 }

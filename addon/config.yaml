@@ -1,0 +1,64 @@
+---
+name: RTLAMR2HA
+version: "2026.12.19"
+slug: rtlamr2ha
+description: Read water, gas and electric meters with an RTL-SDR dongle, straight into Home Assistant
+url: https://github.com/allangood/rtlamr2ha
+panel_icon: mdi:gauge
+arch:
+  - amd64
+  - aarch64
+# Built and published by .github/workflows/release.yml.
+image: "ghcr.io/allangood/{arch}-rtlamr2ha"
+# Stopping is quick (close the dongle, publish "offline"); 30 s is generous.
+timeout: 30
+usb: true
+hassio_api: true
+services:
+  - mqtt:need
+options:
+  general:
+    sleep_for: 60
+    verbosity: info
+    listen_mode: false
+  mqtt:
+    ha_autodiscovery_topic: homeassistant
+    ha_status_topic: homeassistant/status
+    base_topic: rtlamr
+    discovery_interval: 300
+  meters: []
+schema:
+  general:
+    sleep_for: "int(0,)?"
+    watchdog_timeout: "int(0,)?"
+    verbosity: "list(debug|info|warning|critical|none)?"
+    device_id: "int(0,)?"
+    gain: "float(0,50)?"
+    listen_mode: "bool?"
+  mqtt:
+    host: "str?"
+    port: "port?"
+    user: "str?"
+    password: "password?"
+    tls_enabled: "bool?"
+    tls_insecure: "bool?"
+    tls_ca: "str?"
+    tls_cert: "str?"
+    tls_keyfile: "str?"
+    ha_autodiscovery_topic: "str?"
+    ha_status_topic: "str?"
+    base_topic: "str?"
+    discovery_interval: "int(0,)?"
+  meters:
+    - id: "int(1,4294967295)"
+      protocol: "list(scm|scm+|idm|netidm|r900|r900bcd)"
+      name: "str"
+      format: "str?"
+      unit_of_measurement: "str?"
+      icon: "str?"
+      device_class: "list(current|energy|gas|power|water)?"
+      state_class: "list(measurement|total|total_increasing)?"
+      expire_after: "int(0,)?"
+      force_update: "bool?"
+      manufacturer: "str?"
+      model: "str?"
