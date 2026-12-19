@@ -1,0 +1,78 @@
+# rtlamr2ha configuration example (standalone Docker / bare binary).
+#
+# Copy to /etc/rtlamr2ha.yaml, or pass it with --config. Home Assistant
+# add-on users set the same options in the add-on UI instead.
+#
+# The format is rtlamr2mqtt's, so an existing rtlamr2mqtt config works as is.
+# Radio settings (frequency, sample rate, protocols) are derived from the
+# meters below: there is nothing to tune. custom_parameters and
+# general.rtltcp_host from rtlamr2mqtt are ignored.
+
+general:
+  # Seconds to pause after every configured meter has reported. The receiver
+  # is closed while paused. 0 = read continuously.
+  sleep_for: 0
+  # Restart the receiver if nothing is received for this many seconds.
+  # 0 = disabled.
+  watchdog_timeout: 0
+  # debug, info, warning, critical or none
+  verbosity: info
+  # Which RTL-SDR dongle to use when several are plugged in (0 = first).
+  device_id: 0
+  # Tuner gain in dB. Leave unset for automatic gain (recommended).
+  # gain: 19.7
+  # Log every meter in range instead of publishing; use it to find your
+  # meter IDs. Meters below are not required in this mode.
+  listen_mode: false
+
+mqtt:
+  # Broker. Not needed for the Home Assistant add-on: the Mosquitto add-on is
+  # discovered automatically.
+  host: 192.168.1.10
+  port: 1883
+  # user: mqtt_user
+  # password: mqtt_password
+  tls_enabled: false
+  # Accept self-signed or mismatched broker certificates.
+  # tls_insecure: false
+  # CA certificate to verify the broker (default: system CAs).
+  # tls_ca: /etc/ssl/certs/ca-certificates.crt
+  # Client certificate and key, both or neither.
+  # tls_cert: /etc/ssl/client.crt
+  # tls_keyfile: /etc/ssl/client.key
+  ha_autodiscovery_topic: homeassistant
+  ha_status_topic: homeassistant/status
+  # Readings go to <base_topic>/<meter id>/state
+  base_topic: rtlamr
+  # Seconds between re-sending Home Assistant discovery (0 = only on
+  # connect and when Home Assistant restarts).
+  discovery_interval: 300
+
+meters:
+  # id and protocol identify the meter. Protocols: scm, scm+, idm, netidm,
+  # r900, r900bcd.
+  - id: 33333333
+    protocol: scm+
+    # Name shown in Home Assistant.
+    name: my_water_meter
+    # Each '#' is one digit of the raw reading: 001234567 -> "001234.567".
+    format: "######.###"
+    unit_of_measurement: "m³"
+    icon: mdi:gauge
+    # Home Assistant device_class and state_class (default total_increasing).
+    device_class: water
+    # state_class: total_increasing
+    # Seconds without a reading before Home Assistant shows "unavailable".
+    # expire_after: 0
+    # Update Home Assistant even when the value did not change.
+    # force_update: true
+    # Shown in the Home Assistant device info.
+    # manufacturer: "Badger Meter"
+    # model: "ORION SE"
+
+  - id: 22222222
+    protocol: r900
+    name: my_energy_meter
+    format: "######.###"
+    unit_of_measurement: "kWh"
+    device_class: energy

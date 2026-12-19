@@ -1,9 +1,10 @@
 // Command rtlamr2ha receives utility meter transmissions with an RTL-SDR and
 // reports the readings.
 //
-// Current state: the receive pipeline only. Samples come from an IQ file
-// (--replay); readings are printed as JSON lines. Configuration files, MQTT/Home Assistant and direct USB access are
-// not implemented yet (see CLAUDE.md).
+// Current state: configuration and the receive pipeline. Samples come from
+// an IQ file (--replay); readings are printed as JSON lines. MQTT/Home
+// Assistant publishing and direct USB access are not implemented yet (see
+// CLAUDE.md).
 package main
 
 import (
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/allangood/rtlamr2ha/internal/app"
+	"github.com/allangood/rtlamr2ha/internal/config"
 	"github.com/allangood/rtlamr2ha/internal/decode"
 	"github.com/allangood/rtlamr2ha/internal/meter"
 	"github.com/allangood/rtlamr2ha/internal/sdr"
@@ -30,57 +32,47 @@ import (
 // version is set at build time with -ldflags "-X main.version=YYYY.M.D".
 var version = "dev"
 
+// symbolLength is rtlamr's default samples per chip. It is fixed: the
+// sample rate (32768 x symbolLength) is not a user setting.
+const symbolLength = 72
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr, config.Deps{})
 	stop()
 	os.Exit(code)
 }
 
-// meterFlags collects repeated --meter protocol:id flags.
-type meterFlags []app.MeterKey
-
-func (m *meterFlags) String() string { return fmt.Sprint(*m) }
-
-func (m *meterFlags) Set(v string) error {
-	proto, id, ok := strings.Cut(v, ":")
-	if !ok || id == "" {
-		return fmt.Errorf("want protocol:id, got %q", v)
-	}
-	*m = append(*m, app.MeterKey{Protocol: strings.ToLower(proto), ID: id})
-	return nil
-}
-
 type options struct {
-	replay      string
-	symbolLen   int
-	meters      meterFlags
-	unique      bool
-	verbosity   string
-	showVersion bool
+	configPath   string
+	replay       string
+	symbolLength int
+	showVersion  bool
 }
 
 func parseFlags(args []string, stderr io.Writer) (options, error) {
 	var o options
 	fs := flag.NewFlagSet("rtlamr2ha", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	fs.StringVar(&o.replay, "replay", "", "decode a raw IQ file instead of a receiver")
-	fs.IntVar(&o.symbolLen, "symbol-length", 72,
-		"samples per chip, rtlamr's -symbollength (sample rate = 32768 x this)")
-	fs.Var(&o.meters, "meter", "meter to report as protocol:id (repeatable); none = listen mode")
-	fs.BoolVar(&o.unique, "unique", true, "suppress repeated identical messages")
-	fs.StringVar(&o.verbosity, "verbosity", "info", "debug, info, warning, critical or none")
+	fs.StringVar(&o.configPath, "config", "",
+		"config file (.json/.yaml); default: first of "+strings.Join(config.DefaultPaths, ", "))
+	fs.StringVar(&o.replay, "replay", "", "decode a raw IQ file instead of a receiver (development)")
+	fs.IntVar(&o.symbolLength, "symbol-length", symbolLength,
+		"samples per chip of the --replay file (rtlamr -symbollength)")
 	fs.BoolVar(&o.showVersion, "version", false, "print the version and exit")
 	if err := fs.Parse(args); err != nil {
 		return o, err
 	}
 	if fs.NArg() > 0 {
-		return o, fmt.Errorf("unexpected arguments: %v", fs.Args())
+		// The flag package prints its own errors; this one is ours to print.
+		err := fmt.Errorf("unexpected arguments: %v", fs.Args())
+		_, _ = fmt.Fprintln(stderr, err)
+		return o, err
 	}
 	return o, nil
 }
 
-func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+func run(ctx context.Context, args []string, stdout, stderr io.Writer, deps config.Deps) int {
 	opts, err := parseFlags(args, stderr)
 	if errors.Is(err, flag.ErrHelp) {
 		return 0
@@ -93,51 +85,70 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	level, err := parseLevel(opts.verbosity)
+	path := opts.configPath
+	if path == "" {
+		if path, err = config.Find(config.DefaultPaths); err != nil {
+			_, _ = fmt.Fprintln(stderr, err)
+			return 2
+		}
+	}
+	cfg, err := config.Load(ctx, path, deps)
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err)
 		return 2
 	}
-	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: level}))
 
-	if err := serve(ctx, opts, logger, stdout); err != nil {
+	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: logLevel(cfg.General.Verbosity)}))
+	for _, w := range cfg.Warnings {
+		logger.Warn(w)
+	}
+	logger.Info("configuration loaded", slog.String("file", path), slog.Any("config", cfg))
+
+	if err := serve(ctx, cfg, opts, logger, stdout); err != nil {
 		logger.Error("stopped", slog.Any("error", err))
 		return 1
 	}
 	return 0
 }
 
-func serve(ctx context.Context, opts options, logger *slog.Logger, stdout io.Writer) error {
-	listen := len(opts.meters) == 0
+func serve(ctx context.Context, cfg *config.Config, opts options, logger *slog.Logger, stdout io.Writer) error {
+	listen := cfg.General.ListenMode
 	protocols := meter.ListenProtocols
+	var meters []app.MeterKey
 	if !listen {
 		protocols = nil
-		for _, m := range opts.meters {
+		for _, m := range cfg.Meters {
+			meters = append(meters, app.MeterKey{Protocol: m.Protocol, ID: m.ID})
 			if !slices.Contains(protocols, m.Protocol) {
 				protocols = append(protocols, m.Protocol)
 			}
 		}
 	}
 
-	dec, err := decode.New(protocols, opts.symbolLen)
+	dec, err := decode.New(protocols, opts.symbolLength)
 	if err != nil {
 		return err
 	}
+	tuning := dec.Tuning()
+	if g := cfg.General.Gain; g != nil {
+		tuning.AutoGain = false
+		tuning.Gain = int32(*g * 10) // tenths of a dB
+	}
 
 	if opts.replay == "" {
-		return errors.New("no sample source: use --replay FILE (direct USB is not implemented yet)")
+		return errors.New("no sample source: direct USB is not implemented yet, use --replay FILE")
 	}
-	var src sdr.Source = &sdr.FileSource{Path: opts.replay, PadBytes: dec.FlushBytes()}
+	src := &sdr.FileSource{Path: opts.replay, PadBytes: dec.FlushBytes()}
 
-	tuning := dec.Tuning()
 	logger.Info("starting",
 		slog.String("version", version),
 		slog.Any("protocols", protocols),
 		slog.Bool("listen_mode", listen),
 		slog.Uint64("center_freq", uint64(tuning.CenterFreq)),
-		slog.Uint64("sample_rate", uint64(tuning.SampleRate)))
+		slog.Uint64("sample_rate", uint64(tuning.SampleRate)),
+		slog.Bool("auto_gain", tuning.AutoGain))
 
-	p := &app.Pipeline{Source: src, Decoder: dec, Meters: opts.meters, Unique: opts.unique, Logger: logger}
+	p := &app.Pipeline{Source: src, Decoder: dec, Tuning: &tuning, Meters: meters, Unique: true, Logger: logger}
 
 	readings := make(chan meter.Reading, 100)
 	done := make(chan error, 1)
@@ -183,19 +194,17 @@ func jsonReading(r meter.Reading) readingJSON {
 	}
 }
 
-// parseLevel maps rtlamr2mqtt's verbosity names to slog levels.
-func parseLevel(v string) (slog.Level, error) {
-	switch strings.ToLower(v) {
+// logLevel maps a validated config verbosity to a slog level.
+func logLevel(v string) slog.Level {
+	switch v {
 	case "debug":
-		return slog.LevelDebug, nil
-	case "info":
-		return slog.LevelInfo, nil
-	case "warning", "warn":
-		return slog.LevelWarn, nil
-	case "critical", "error":
-		return slog.LevelError, nil
+		return slog.LevelDebug
+	case "warning":
+		return slog.LevelWarn
+	case "critical":
+		return slog.LevelError
 	case "none":
-		return slog.LevelError + 100, nil
+		return slog.LevelError + 100
 	}
-	return 0, fmt.Errorf("unknown verbosity %q (debug, info, warning, critical, none)", v)
+	return slog.LevelInfo
 }

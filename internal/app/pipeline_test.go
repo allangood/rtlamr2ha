@@ -194,3 +194,34 @@ func TestPipelineStopsOnCancel(t *testing.T) {
 		t.Fatal("Run did not return after cancel")
 	}
 }
+
+// tuningSource records the tuning it was started with.
+type tuningSource struct{ got *sdr.Tuning }
+
+func (s tuningSource) Run(_ context.Context, t sdr.Tuning, _ int, _ chan<- []byte) error {
+	*s.got = t
+	return sdr.ErrEndOfStream
+}
+
+func TestPipelineTuning(t *testing.T) {
+	dec, _ := decode.New([]string{meter.SCM}, 72)
+
+	var got sdr.Tuning
+	p := &Pipeline{Source: tuningSource{&got}, Decoder: dec}
+	if err := p.Run(context.Background(), make(chan meter.Reading, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if got != dec.Tuning() {
+		t.Errorf("default tuning = %+v, want decoder's %+v", got, dec.Tuning())
+	}
+
+	manual := dec.Tuning()
+	manual.AutoGain, manual.Gain = false, 197
+	p = &Pipeline{Source: tuningSource{&got}, Decoder: dec, Tuning: &manual}
+	if err := p.Run(context.Background(), make(chan meter.Reading, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if got != manual {
+		t.Errorf("override tuning = %+v, want %+v", got, manual)
+	}
+}

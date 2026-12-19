@@ -81,8 +81,8 @@ IQ file ───────►│  └─ FileSource  (replay, tests)      │
 ### Layout (✓ = exists)
 
 ```
-✓ cmd/rtlamr2ha/            main: flags, signal handling, wiring (config/MQTT not yet)
-  internal/config/          load + validate config (add-on options.json / standalone YAML)
+✓ cmd/rtlamr2ha/            main: --config, signal handling, wiring (MQTT not yet; --replay as source)
+✓ internal/config/          load + validate config (add-on options.json / standalone YAML)
 ✓ internal/sdr/             Source interface, FileSource (replay)
   internal/sdr/usb/         USBSource (cgo + librtlsdr), behind a build tag
 ✓ internal/decode/          wrapper: protocol selection, tuning, cross-block dedupe, Message → Reading
@@ -94,11 +94,12 @@ IQ file ───────►│  └─ FileSource  (replay, tests)      │
 ✓ internal/iqsynth/         synthetic IQ captures with chosen field values, for every protocol
   internal/ha/              HA discovery payload builders (pure functions, no I/O)
   internal/mqtt/            broker client, publish logic
-  internal/supervisor/      HA Supervisor API client (MQTT service discovery)
+✓ internal/supervisor/      HA Supervisor API client (MQTT service discovery)
 ✓ tools/iqserve/            serve an IQ file over rtl_tcp (feeds upstream rtlamr for references)
 ✓ tools/iqsynth/            write the synthetic golden captures
 ✓ testdata/iq/              captures + upstream rtlamr references; LOCAL ONLY, not in git
   addon/                    HA add-on files: config.yaml, Dockerfile, DOCS.md, icon
+✓ rtlamr2ha.example.yaml    documented example config (a test loads it, keep it warning-free)
 ```
 
 Keep `internal/decode` and `internal/sdr` free of MQTT and HA knowledge. The decoder layer must
@@ -239,6 +240,12 @@ YAML files load unchanged. Rules:
 - **Obsolete keys are tolerated, never fatal:** `custom_parameters` (the add-on's defaults
   include `custom_parameters: {}`, so every install has it) and `general.rtltcp_host`. Ignore
   them. Log one warning if they hold a non-empty value.
+- Unknown keys (typos) are warnings, not errors. Every validation error is collected and
+  reported at once, with its key path (`meters[2].protocol: ...`), and the process exits 2.
+- `listen_mode: true` ignores `meters` (decode everything) and forces `sleep_for` to 0.
+- `meters[].name` defaults to `Unknown Meter` (rtlamr2mqtt behavior). IDs may be numbers or
+  numeric strings; they are normalized (no leading zeros) and must fit in 32 bits. The same ID
+  under two protocols is two meters. The same (protocol, ID) twice is an error.
 - If the decoder cannot keep up with the sample rate, log a clear warning. That is the
   signal for whether a symbol-length setting is ever needed (rtlamr suggests lower values for
   weak CPUs). Do not add the setting preemptively.
@@ -294,10 +301,11 @@ scripts/dev govulncheck ./...
 # Packages that need no hardware must also build and test without cgo:
 scripts/dev env CGO_ENABLED=0 go test ./internal/config ./internal/ha ./internal/meter ./internal/mqtt
 
-# Replay a recorded IQ file through the pipeline (no dongle needed); JSON lines on stdout
-scripts/dev go run ./cmd/rtlamr2ha --replay testdata/iq/synth_mixed_cl32.bin --symbol-length 32 \
-    --meter scm:17569243 --meter idm:33333333
-# No --meter = listen mode. Temporary flags until internal/config exists.
+# Replay a recorded IQ file through the pipeline (no dongle needed); JSON lines on stdout.
+# Meters, listen mode and verbosity come from the config file. --symbol-length only describes
+# the replay file (the product always uses 72).
+scripts/dev go run ./cmd/rtlamr2ha --config rtlamr2ha.example.yaml \
+    --replay testdata/iq/synth_mixed_cl32.bin --symbol-length 32
 
 # Create/refresh the local testdata/ folder (required after a fresh clone: it is not in git)
 scripts/dev scripts/golden-reference
@@ -381,19 +389,25 @@ Date-based `YYYY.M.D`, same as rtlamr2mqtt. Inject the version at build time wit
 
 ## Status and Next Steps
 
-**Done (no USB needed):** vendored rtlamr v0.9.7 decoders. Golden parity with the upstream
-binary for all six protocols at chip lengths 32 and 72, plus the real upstream SCM capture.
-`FileSource`. The `Pipeline` with (protocol, ID) filtering, the
-unique filter and drop-oldest backpressure. A CLI that prints readings as JSON lines.
+Every increment is its own PR, merged when CI is green.
+
+**Done (no USB needed):**
+- #1: vendored rtlamr v0.9.7 decoders with golden parity against the upstream binary (all six
+  protocols at chip lengths 32 and 72, plus the real upstream SCM capture), `FileSource`, the
+  `Pipeline` ((protocol, ID) filtering, unique filter, drop-oldest backpressure), and a CLI that
+  prints JSON lines.
+- #2: remote rtl_tcp removed; USB is the only source.
+- #3: `internal/config` + `internal/supervisor`: rtlamr2mqtt-compatible config with Supervisor
+  broker discovery. The CLI takes `--config`.
 
 **Next, in order:**
-1. `internal/config`: rtlamr2mqtt-compatible config, which replaces the temporary CLI flags.
-2. `internal/ha` + `internal/mqtt`: discovery payloads and publishing (compatibility contract
-   above), tested against an in-process broker.
-3. Sleep cycle and watchdog in `internal/app`, using fake sources and an injected clock.
-4. `--record` mode.
-5. `internal/sdr/usb` (cgo + librtlsdr), which needs a dongle on the dev host for anything beyond
+1. `internal/ha` + `internal/mqtt`: discovery payloads and publishing (compatibility contract
+   above), tested against an in-process broker. Include re-publishing the last reading when
+   `expire_after` is set, so dedupe does not make flat meters go unavailable.
+2. Sleep cycle and watchdog in `internal/app`, using fake sources and an injected clock.
+3. `--record` mode.
+4. `internal/sdr/usb` (cgo + librtlsdr), which needs a dongle on the dev host for anything beyond
    compiling. The wedged-USB recovery design above applies.
-6. `addon/` packaging, multi-arch build.
+5. `addon/` packaging, multi-arch build.
 
-The current dev host has no USB, so steps 1–4 come first.
+The current dev host has no USB, so steps 1–3 come first.
