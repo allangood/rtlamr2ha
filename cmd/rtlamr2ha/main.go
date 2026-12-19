@@ -44,10 +44,12 @@ func main() {
 }
 
 type options struct {
-	configPath   string
-	replay       string
-	symbolLength int
-	showVersion  bool
+	configPath    string
+	replay        string
+	symbolLength  int
+	record        string
+	recordSeconds int
+	showVersion   bool
 }
 
 func parseFlags(args []string, stderr io.Writer) (options, error) {
@@ -59,8 +61,17 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	fs.StringVar(&o.replay, "replay", "", "decode a raw IQ file instead of a receiver (development)")
 	fs.IntVar(&o.symbolLength, "symbol-length", symbolLength,
 		"samples per chip of the --replay file (rtlamr -symbollength)")
+	fs.StringVar(&o.record, "record", "",
+		"also save the raw samples to this file (+ .json metadata), for bug reports and new meters")
+	fs.IntVar(&o.recordSeconds, "record-seconds", 60,
+		"seconds of samples to save with --record (about 4.7 MB per second)")
 	fs.BoolVar(&o.showVersion, "version", false, "print the version and exit")
 	if err := fs.Parse(args); err != nil {
+		return o, err
+	}
+	if o.recordSeconds <= 0 {
+		err := fmt.Errorf("--record-seconds must be at least 1, got %d", o.recordSeconds)
+		_, _ = fmt.Fprintln(stderr, err)
 		return o, err
 	}
 	if fs.NArg() > 0 {
@@ -138,7 +149,30 @@ func serve(ctx context.Context, cfg *config.Config, opts options, logger *slog.L
 	if opts.replay == "" {
 		return errors.New("no sample source: direct USB is not implemented yet, use --replay FILE")
 	}
-	src := &sdr.FileSource{Path: opts.replay, PadBytes: dec.FlushBytes()}
+	var src sdr.Source = &sdr.FileSource{Path: opts.replay, PadBytes: dec.FlushBytes()}
+
+	if opts.record != "" {
+		rec := &sdr.Recorder{
+			Source: src,
+			Path:   opts.record,
+			Limit:  int64(opts.recordSeconds) * int64(tuning.SampleRate) * 2, // 2 bytes per sample
+			Meta:   sdr.RecordingMeta{ChipLength: opts.symbolLength, Version: version},
+			OnDone: func(path string, n int64) {
+				logger.Info("recording saved", slog.String("file", path), slog.Int64("bytes", n))
+			},
+		}
+		defer func() {
+			done := rec.Done()
+			if err := rec.Close(); err != nil {
+				logger.Error("cannot save recording", slog.String("file", opts.record), slog.Any("error", err))
+			} else if !done {
+				logger.Info("recording saved (stopped before --record-seconds)", slog.String("file", opts.record))
+			}
+		}()
+		logger.Info("recording samples", slog.String("file", opts.record),
+			slog.Int("seconds", opts.recordSeconds))
+		src = rec
+	}
 
 	logger.Info("starting",
 		slog.String("version", version),

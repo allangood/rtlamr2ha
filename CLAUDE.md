@@ -396,8 +396,14 @@ Follow TDD. Every package except the cgo USB wrapper must be testable without ha
 - **Flushing:** a packet is only reported once the longest enabled packet length has passed
   its preamble. Finite streams need `Decoder.FlushBytes()` of trailing silence
   (`FileSource.PadBytes`). Tests that build their own streams must pad the same way.
-- **`--record` mode** writes raw IQ to a file so users can send captures for new or broken meters.
-  Build it early, because it feeds the golden tests.
+- **`--record FILE [--record-seconds N]`** (default 60 s, about 4.7 MB/s at chip length 72)
+  saves the raw samples the receiver gets, plus `FILE.json` with sample rate, center
+  frequency, chip length, gain and version. This is how users send captures of new or broken
+  meters, and how real captures for golden tests are made. It records *everything*, not only
+  stretches around decoded packets like rtlamr's `-samplefile`, because an unknown meter is
+  never decoded. Use `listen_mode` while recording so every protocol is tuned for. Replay a
+  capture with `--replay FILE --symbol-length <chip_length from the .json>`. `sdr.Recorder`
+  wraps any `Source` and keeps recording across pipeline rounds until the limit.
 - **Pipeline:** drive `internal/app` with a fake `Source` (IQ file or synthetic) and a fake sink.
   Test the sleep cycle, the watchdog triggers, drop-oldest backpressure and shutdown with
   short timeouts. Timing is tested with real time and short configurable durations (ms):
@@ -461,10 +467,12 @@ Every increment is its own PR, merged when CI is green.
 - #5: receiver supervision in `internal/app`: sleep cycle, watchdog, restart backoff with
   give-up, and wedged-receiver detection. Plus `Decoder.Reset` and the ID 0 guard.
 
-**Next, in order:**
-1. `--record` mode.
-2. `internal/sdr/usb` (cgo + librtlsdr), which needs a dongle on the dev host for anything beyond
-   compiling. The wedged-USB recovery design above applies.
-3. `addon/` packaging, multi-arch build.
+- #6: `--record` (raw capture + metadata) for bug reports and golden tests.
 
-The current dev host has no USB, so step 1 comes first.
+**Next, in order:**
+1. `internal/sdr/usb` (cgo + librtlsdr). It needs a dongle on the dev host for anything beyond
+   compiling. The wedged-USB recovery design above applies. Until then, the binary runs only
+   with `--replay`.
+2. `addon/` packaging, multi-arch build, user-facing README/DOCS.
+
+Everything that can be built and tested without a dongle is done.
