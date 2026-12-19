@@ -20,6 +20,10 @@ stdout parsing, `stdbuf`, ready-pattern detection, process-group killing, or `ti
 Those exist only because the old pieces were separate programs. Data flows through typed Go
 values and channels from the USB samples to the MQTT publish.
 
+**The dongle is the only sample source.** There is no rtl_tcp support, neither as a server nor
+as a client for a remote rtl_tcp (`rtltcp_host` is dropped). The only other `Source` is the IQ
+file replay used for tests and `--replay`. Do not add network sources back.
+
 It must run as:
 1. A **Home Assistant add-on** (primary target), amd64 and aarch64
 2. A **standalone Docker container**
@@ -55,7 +59,7 @@ Vendored code keeps its upstream copyright headers. Credit both projects in the 
                 ┌──────────── internal/sdr ────────────┐
 RTL-SDR (USB) ─►│ Source interface                     │
                 │  ├─ USBSource   (cgo + librtlsdr)    │
-remote rtl_tcp ►│  └─ TCPSource   (rtl_tcp protocol)   │
+IQ file ───────►│  └─ FileSource  (replay, tests)      │
                 └──────────────┬───────────────────────┘
                                │ IQ sample blocks (chan)
                 ┌──────────────▼─── internal/decode ───┐
@@ -80,12 +84,13 @@ remote rtl_tcp ►│  └─ TCPSource   (rtl_tcp protocol)   │
 ✓ cmd/rtlamr2ha/            main: flags, signal handling, wiring (config/MQTT not yet)
   internal/config/          load + validate config (add-on options.json / standalone YAML)
 ✓ internal/sdr/             Source interface, FileSource (replay)
-✓ internal/sdr/rtltcp/      rtl_tcp protocol + client Source; rtltcptest/ = fake server
   internal/sdr/usb/         USBSource (cgo + librtlsdr), behind a build tag
 ✓ internal/decode/          wrapper: protocol selection, tuning, cross-block dedupe, Message → Reading
 ✓ internal/decode/rtlamr/   vendored upstream rtlamr v0.9.7 decoders (see its README; do not edit)
 ✓ internal/meter/           Reading type, protocol names, Format (format_number)
 ✓ internal/app/             Pipeline: source → decoder → (protocol, ID) filter → unique → readings
+✓ internal/rtltcptest/      fake rtl_tcp server: TEST TOOLING ONLY (feeds upstream rtlamr)
+✓ internal/testfiles/       locate local testdata/ captures, fail with instructions if missing
 ✓ internal/iqsynth/         synthetic IQ captures with chosen field values, for every protocol
   internal/ha/              HA discovery payload builders (pure functions, no I/O)
   internal/mqtt/            broker client, publish logic
@@ -144,8 +149,6 @@ kill `rtl_tcp`. In-process you cannot kill a blocked C call, so **design recover
 - After a USB reset the device can drop out of enumeration for a moment. Retry the lookup
   for a few hundred ms before giving up (lesson from `usb_utils.reset_usb_device`).
 - If `rtlsdr_cancel_async` itself hangs past a deadline, log it and exit. Do not leak a stuck thread.
-- `TCPSource` (remote rtl_tcp) handles its own reconnects. It has no USB to reset, so it
-  re-sends the tune commands or reconnects instead.
 
 ### Sleep cycle (`general.sleep_for`)
 
@@ -225,12 +228,20 @@ YAML files load unchanged. Rules:
 - Meter IDs are **strings** internally, even though the config holds them as ints.
 - Validate at startup and fail fast with a clear message: no meters and no listen mode,
   unknown protocol, negative watchdog, TLS files that do not exist.
-- `custom_parameters.rtltcp` / `.rtlamr` (free-form CLI strings) **are gone**. Replace the
-  options people actually used with typed fields under `general` (or an `sdr:` section):
-  `device_id` / device serial, `sample_rate`, `center_frequency`, `gain`, `ppm`, and a
-  `unique` dedupe toggle. If an old config contains `custom_parameters`, log a warning that names
-  the new fields. Do not fail on it.
-- `general.rtltcp_host`: unset means USB (default). Set means `TCPSource` to that remote rtl_tcp.
+- **Radio settings are derived, not configured** (decided with the user). Protocols, ID filter,
+  center frequency and sample rate all follow from the configured meters (`decode.New`).
+  Symbol length is fixed at rtlamr's default of 72. Dedupe of identical repeats is always on.
+  There is no ppm setting: these meters hop frequencies and the decoder's ~2.4 MHz window
+  absorbs dongle drift.
+- **Only hardware/setup settings are exposed:** `general.device_id` (which dongle; consider
+  matching by serial too) and an optional `gain` (tenths of a dB is internal; the user gives
+  dB). Automatic gain is the default.
+- **Obsolete keys are tolerated, never fatal:** `custom_parameters` (the add-on's defaults
+  include `custom_parameters: {}`, so every install has it) and `general.rtltcp_host`. Ignore
+  them. Log one warning if they hold a non-empty value.
+- If the decoder cannot keep up with the sample rate, log a clear warning. That is the
+  signal for whether a symbol-length setting is ever needed (rtlamr suggests lower values for
+  weak CPUs). Do not add the setting preemptively.
 
 ## Development Environment: everything runs in a container
 
@@ -286,8 +297,7 @@ scripts/dev env CGO_ENABLED=0 go test ./internal/config ./internal/ha ./internal
 # Replay a recorded IQ file through the pipeline (no dongle needed); JSON lines on stdout
 scripts/dev go run ./cmd/rtlamr2ha --replay testdata/iq/synth_mixed_cl32.bin --symbol-length 32 \
     --meter scm:17569243 --meter idm:33333333
-# No --meter = listen mode. --rtltcp HOST:PORT instead of --replay for a remote rtl_tcp.
-# Temporary flags until internal/config exists.
+# No --meter = listen mode. Temporary flags until internal/config exists.
 
 # Create/refresh the local testdata/ folder (required after a fresh clone: it is not in git)
 scripts/dev scripts/golden-reference
@@ -352,7 +362,9 @@ Follow TDD. Every package except the cgo USB wrapper must be testable without ha
 - No package-level mutable state. Pass dependencies explicitly. Any goroutine you start must
   have an owner that waits for it to exit.
 - Keep vendored rtlamr code in its own directory, with a `README` that names the upstream
-  commit and lists every local change, so upstream fixes can still be merged.
+  commit and lists every local change, so upstream fixes can still be merged. **Never run
+  `gofmt -w` or `goimports -w` on `internal/`** as a whole: that rewrites vendored files.
+  Format the packages you changed. CI verifies `internal/decode/rtlamr/UPSTREAM.sha256`.
 
 ## Versioning
 
@@ -371,7 +383,7 @@ Date-based `YYYY.M.D`, same as rtlamr2mqtt. Inject the version at build time wit
 
 **Done (no USB needed):** vendored rtlamr v0.9.7 decoders. Golden parity with the upstream
 binary for all six protocols at chip lengths 32 and 72, plus the real upstream SCM capture.
-`FileSource` and the rtl_tcp client `Source`. The `Pipeline` with (protocol, ID) filtering, the
+`FileSource`. The `Pipeline` with (protocol, ID) filtering, the
 unique filter and drop-oldest backpressure. A CLI that prints readings as JSON lines.
 
 **Next, in order:**

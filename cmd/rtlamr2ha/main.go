@@ -2,8 +2,7 @@
 // reports the readings.
 //
 // Current state: the receive pipeline only. Samples come from an IQ file
-// (--replay) or a remote rtl_tcp (--rtltcp); readings are printed as JSON
-// lines. Configuration files, MQTT/Home Assistant and direct USB access are
+// (--replay); readings are printed as JSON lines. Configuration files, MQTT/Home Assistant and direct USB access are
 // not implemented yet (see CLAUDE.md).
 package main
 
@@ -26,7 +25,6 @@ import (
 	"github.com/allangood/rtlamr2ha/internal/decode"
 	"github.com/allangood/rtlamr2ha/internal/meter"
 	"github.com/allangood/rtlamr2ha/internal/sdr"
-	"github.com/allangood/rtlamr2ha/internal/sdr/rtltcp"
 )
 
 // version is set at build time with -ldflags "-X main.version=YYYY.M.D".
@@ -55,7 +53,6 @@ func (m *meterFlags) Set(v string) error {
 
 type options struct {
 	replay      string
-	rtltcp      string
 	symbolLen   int
 	meters      meterFlags
 	unique      bool
@@ -68,7 +65,6 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	fs := flag.NewFlagSet("rtlamr2ha", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.StringVar(&o.replay, "replay", "", "decode a raw IQ file instead of a receiver")
-	fs.StringVar(&o.rtltcp, "rtltcp", "", "receive from a remote rtl_tcp at host:port")
 	fs.IntVar(&o.symbolLen, "symbol-length", 72,
 		"samples per chip, rtlamr's -symbollength (sample rate = 32768 x this)")
 	fs.Var(&o.meters, "meter", "meter to report as protocol:id (repeatable); none = listen mode")
@@ -128,18 +124,10 @@ func serve(ctx context.Context, opts options, logger *slog.Logger, stdout io.Wri
 		return err
 	}
 
-	var src sdr.Source
-	switch {
-	case opts.replay != "" && opts.rtltcp != "":
-		return errors.New("use either --replay or --rtltcp, not both")
-	case opts.replay != "":
-		src = &sdr.FileSource{Path: opts.replay, PadBytes: dec.FlushBytes()}
-	case opts.rtltcp != "":
-		src = &rtltcp.Source{Addr: opts.rtltcp}
-	default:
-		return errors.New("no sample source: use --replay FILE or --rtltcp HOST:PORT " +
-			"(direct USB is not implemented yet)")
+	if opts.replay == "" {
+		return errors.New("no sample source: use --replay FILE (direct USB is not implemented yet)")
 	}
+	var src sdr.Source = &sdr.FileSource{Path: opts.replay, PadBytes: dec.FlushBytes()}
 
 	tuning := dec.Tuning()
 	logger.Info("starting",
