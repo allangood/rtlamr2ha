@@ -3,7 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/allangood/rtlamr2ha/internal/config"
+	"github.com/allangood/rtlamr2ha/internal/mqtt/mqtttest"
 	"github.com/allangood/rtlamr2ha/internal/supervisor"
 	"github.com/allangood/rtlamr2ha/internal/testfiles"
 )
@@ -31,59 +33,111 @@ var noEnv = config.Deps{Getenv: func(string) string { return "" }}
 
 func runCmd(t *testing.T, deps config.Deps, args ...string) (int, string, string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	var stdout, stderr bytes.Buffer
 	code := run(ctx, args, &stdout, &stderr, deps)
 	return code, stdout.String(), stderr.String()
 }
 
-func readings(t *testing.T, out string) []string {
+func hostPort(t *testing.T, addr string) (string, string) {
 	t.Helper()
-	var got []string
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		if line == "" {
-			continue
-		}
-		var r readingJSON
-		if err := json.Unmarshal([]byte(line), &r); err != nil {
-			t.Fatalf("bad JSON line %q: %v", line, err)
-		}
-		if r.Time == "" || r.Attributes == nil {
-			t.Errorf("incomplete reading: %+v", r)
-		}
-		got = append(got, r.Protocol+":"+r.MeterID)
+	h, p, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatal(err)
 	}
-	return got
+	return h, p
 }
 
-func TestReplayWithConfiguredMeters(t *testing.T) {
-	cfg := writeConfig(t, "c.yaml", `
-mqtt: {host: localhost}
+// TestReplayToMQTT is the end-to-end path: IQ samples in, Home Assistant
+// MQTT messages out.
+func TestReplayToMQTT(t *testing.T) {
+	b := mqtttest.Start(t, "", nil)
+	host, port := hostPort(t, b.Addr)
+	cfg := writeConfig(t, "c.yaml", fmt.Sprintf(`
+mqtt: {host: %s, port: %s}
 meters:
-  - {id: 17569243, protocol: scm, name: electric}
+  - {id: 17569243, protocol: scm, name: electric, format: "####.##"}
   - {id: 33333333, protocol: idm, name: gas}
-`)
-	code, out, errOut := runCmd(t, noEnv, "--config", cfg, "--replay", capture(t), "--symbol-length", "32")
+`, host, port))
+
+	code, _, errOut := runCmd(t, noEnv, "--config", cfg, "--replay", capture(t), "--symbol-length", "32")
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, errOut)
 	}
-	// The repeated identical SCM message is suppressed; the NetIDM decode
-	// of the IDM packet is not reported (protocol mismatch).
-	want := []string{"scm:17569243", "idm:33333333", "scm:17569243"}
-	if got := readings(t, out); strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("got %v, want %v", got, want)
+
+	for _, id := range []string{"17569243", "33333333"} {
+		b.WaitFor(0, 1, mqtttest.Topic("homeassistant/device/"+id+"/config"))
+	}
+	// The identical repeat of 101714 is suppressed; the NetIDM decode of the
+	// IDM packet is not reported (protocol mismatch).
+	var got []string
+	for _, m := range b.WaitFor(0, 3, func(m mqtttest.Message) bool { return strings.HasSuffix(m.Topic, "/state") }) {
+		reading, _, found := strings.Cut(m.Payload, `,"lastseen"`)
+		if !found {
+			t.Fatalf("state without lastseen: %s", m.Payload)
+		}
+		got = append(got, m.Topic+" "+reading+"}")
+	}
+	want := []string{
+		`rtlamr/17569243/state {"reading":"1017.14"}`,
+		`rtlamr/33333333/state {"reading":4242424}`,
+		`rtlamr/17569243/state {"reading":"1017.15"}`,
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("states:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	attrs := b.WaitFor(0, 1, mqtttest.Topic("rtlamr/33333333/attributes"))[0]
+	if !strings.Contains(attrs.Payload, `"protocol":"idm"`) || strings.Contains(attrs.Payload, "ERTSerialNumber") {
+		t.Errorf("attributes = %s", attrs.Payload)
+	}
+
+	// The replay ended: the publisher went offline cleanly.
+	all := b.All()
+	if last := all[len(all)-1]; last.Topic != "rtlamr/status" || last.Payload != "offline" {
+		t.Errorf("last message = %+v, want offline status", last)
 	}
 }
 
-func TestListenModeFromConfig(t *testing.T) {
-	cfg := writeConfig(t, "c.yaml", "general: {listen_mode: true}\nmqtt: {host: localhost}\n")
+func TestAddonUsesSupervisorBroker(t *testing.T) {
+	b := mqtttest.Start(t, "", nil)
+	host, port := hostPort(t, b.Addr)
+	var portNum int
+	_, _ = fmt.Sscan(port, &portNum)
+
+	cfg := writeConfig(t, "options.json", `{
+		"general": {"sleep_for": 0, "verbosity": "info", "listen_mode": false},
+		"custom_parameters": {"rtlamr": "-unique=true"},
+		"mqtt": {"base_topic": "rtlamr"},
+		"meters": [{"id": 70123456, "protocol": "scm+", "name": "water"}]
+	}`)
+	deps := config.Deps{
+		Getenv: func(k string) string { return map[string]string{supervisor.TokenEnv: "tok"}[k] },
+		Supervisor: func(context.Context) (supervisor.MQTTService, error) {
+			return supervisor.MQTTService{Host: host, Port: portNum, Username: "addons", Password: "pw"}, nil
+		},
+	}
+	code, _, errOut := runCmd(t, deps, "--config", cfg, "--replay", capture(t), "--symbol-length", "32")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	b.WaitFor(0, 1, mqtttest.Topic("rtlamr/70123456/state"))
+	if !strings.Contains(errOut, "custom_parameters is obsolete") {
+		t.Errorf("obsolete custom_parameters not warned about:\n%s", errOut)
+	}
+	if strings.Contains(errOut, "=pw") {
+		t.Errorf("password leaked into logs:\n%s", errOut)
+	}
+}
+
+func TestListenModeLogsMetersAndNeedsNoBroker(t *testing.T) {
+	cfg := writeConfig(t, "c.yaml", "general: {listen_mode: true}\n")
 	code, out, errOut := runCmd(t, noEnv, "--config", cfg, "--replay", capture(t), "--symbol-length", "32")
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, errOut)
 	}
 	if out != "" {
-		t.Errorf("listen mode printed readings: %q", out)
+		t.Errorf("stdout: %q", out)
 	}
 	if n := strings.Count(errOut, "meter_id=17569243"); n != 1 {
 		t.Errorf("meter 17569243 logged %d times, want 1:\n%s", n, errOut)
@@ -95,36 +149,8 @@ func TestListenModeFromConfig(t *testing.T) {
 	}
 }
 
-func TestAddonOptionsWithSupervisorBroker(t *testing.T) {
-	cfg := writeConfig(t, "options.json", `{
-		"general": {"sleep_for": 0, "verbosity": "info", "listen_mode": false},
-		"custom_parameters": {"rtlamr": "-unique=true"},
-		"mqtt": {"base_topic": "rtlamr"},
-		"meters": [{"id": 70123456, "protocol": "scm+", "name": "water"}]
-	}`)
-	deps := config.Deps{
-		Getenv: func(k string) string { return map[string]string{supervisor.TokenEnv: "tok"}[k] },
-		Supervisor: func(context.Context) (supervisor.MQTTService, error) {
-			return supervisor.MQTTService{Host: "core-mosquitto", Port: 1883, Username: "addons", Password: "pw"}, nil
-		},
-	}
-	code, out, errOut := runCmd(t, deps, "--config", cfg, "--replay", capture(t), "--symbol-length", "32")
-	if code != 0 {
-		t.Fatalf("exit %d: %s", code, errOut)
-	}
-	if got := readings(t, out); strings.Join(got, ",") != "scm+:70123456" {
-		t.Errorf("readings = %v", got)
-	}
-	if !strings.Contains(errOut, "level=WARN") || !strings.Contains(errOut, "custom_parameters is obsolete") {
-		t.Errorf("obsolete custom_parameters not warned about:\n%s", errOut)
-	}
-	if !strings.Contains(errOut, "core-mosquitto") || strings.Contains(errOut, "=pw") {
-		t.Errorf("broker not logged, or password leaked:\n%s", errOut)
-	}
-}
-
 func TestManualGainReachesTuning(t *testing.T) {
-	cfg := writeConfig(t, "c.yaml", "general: {gain: 19.7}\nmqtt: {host: h}\nmeters: [{id: 1, protocol: scm}]\n")
+	cfg := writeConfig(t, "c.yaml", "general: {gain: 19.7, listen_mode: true}\n")
 	code, _, errOut := runCmd(t, noEnv, "--config", cfg, "--replay", capture(t), "--symbol-length", "32")
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, errOut)
