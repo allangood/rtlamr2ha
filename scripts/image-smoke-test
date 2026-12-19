@@ -17,6 +17,9 @@ MQTT_IMAGE=docker.io/library/eclipse-mosquitto:2
 
 ID="rtlamr2ha-smoke-$$"
 WORK="$(mktemp -d)"
+# Readable by the containers' users: Docker runs them as other users than the
+# host's (Mosquitto as "mosquitto"), rootless Podman as the host user.
+chmod 755 "$WORK"
 cleanup() {
   "$ENGINE" rm -f "$ID-mqtt" "$ID-sub" >/dev/null 2>&1 || true
   "$ENGINE" network rm "$ID" >/dev/null 2>&1 || true
@@ -31,8 +34,8 @@ echo "== version"
 echo "== synthetic capture (tools/iqsynth, chip length 72)"
 "$ENGINE" run --rm -v "$ROOT:/src:ro" -v "$WORK:/out" -w /src -e GOFLAGS=-buildvcs=false \
   -e GOCACHE=/tmp/gocache -e GOMODCACHE=/tmp/gomod \
-  "$GO_IMAGE" go run ./tools/iqsynth -chiplength 72 -o /out/capture.bin
-chmod a+r "$WORK/capture.bin"
+  "$GO_IMAGE" sh -c 'go run ./tools/iqsynth -chiplength 72 -o /out/capture.bin && chmod 644 /out/capture.bin'
+# (chmod inside: under Docker the file belongs to the container's root.)
 
 cat > "$WORK/mosquitto.conf" <<'EOF'
 listener 1883 0.0.0.0
