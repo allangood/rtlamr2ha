@@ -1,0 +1,90 @@
+{
+  "_source": "rtlamr2mqtt helpers/ha_messages.py meter_discover_payload (v2026.11.8); regenerate only from that code",
+  "full": {
+    "base_topic": "rtlamr",
+    "payload": {
+      "device": {
+        "identifiers": [
+          "meter_33333333"
+        ],
+        "name": "my_water_meter",
+        "manufacturer": "Badger Meter",
+        "model": "ORION SE",
+        "sw_version": "2026.11.8",
+        "serial_number": 33333333,
+        "hw_version": "1.0"
+      },
+      "origin": {
+        "name": "2mqtt",
+        "sw_version": "2026.11.8",
+        "support_url": "https://github.com/allangood/rtlamr2mqtt"
+      },
+      "components": {
+        "33333333_reading": {
+          "platform": "sensor",
+          "name": "Reading",
+          "value_template": "{{ value_json.reading|float }}",
+          "json_attributes_topic": "rtlamr/33333333/attributes",
+          "unique_id": "33333333_reading",
+          "unit_of_measurement": "m³",
+          "icon": "mdi:gauge",
+          "device_class": "water",
+          "state_class": "total_increasing",
+          "expire_after": 900,
+          "force_update": true
+        },
+        "33333333_lastseen": {
+          "platform": "sensor",
+          "name": "Last Seen",
+          "device_class": "timestamp",
+          "value_template": "{{ value_json.lastseen }}",
+          "unique_id": "33333333_lastseen"
+        }
+      },
+      "state_topic": "rtlamr/33333333/state",
+      "availability_topic": "rtlamr/status",
+      "qos": 1
+    }
+  },
+  "minimal": {
+    "base_topic": "meters",
+    "payload": {
+      "device": {
+        "identifiers": [
+          "meter_22222222"
+        ],
+        "name": "Unknown Meter",
+        "manufacturer": "RTLAMR2MQTT",
+        "model": "Smart Meter",
+        "sw_version": "2026.11.8",
+        "serial_number": 22222222,
+        "hw_version": "1.0"
+      },
+      "origin": {
+        "name": "2mqtt",
+        "sw_version": "2026.11.8",
+        "support_url": "https://github.com/allangood/rtlamr2mqtt"
+      },
+      "components": {
+        "22222222_reading": {
+          "platform": "sensor",
+          "name": "Reading",
+          "value_template": "{{ value_json.reading|float }}",
+          "json_attributes_topic": "meters/22222222/attributes",
+          "unique_id": "22222222_reading",
+          "state_class": "total_increasing"
+        },
+        "22222222_lastseen": {
+          "platform": "sensor",
+          "name": "Last Seen",
+          "device_class": "timestamp",
+          "value_template": "{{ value_json.lastseen }}",
+          "unique_id": "22222222_lastseen"
+        }
+      },
+      "state_topic": "meters/22222222/state",
+      "availability_topic": "meters/status",
+      "qos": 1
+    }
+  }
+}

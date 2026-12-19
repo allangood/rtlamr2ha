@@ -1,15 +1,13 @@
 // Command rtlamr2ha receives utility meter transmissions with an RTL-SDR and
 // reports the readings.
 //
-// Current state: configuration and the receive pipeline. Samples come from
-// an IQ file (--replay); readings are printed as JSON lines. MQTT/Home
-// Assistant publishing and direct USB access are not implemented yet (see
-// CLAUDE.md).
+// Readings are published to MQTT for Home Assistant (with discovery), or
+// only logged in listen mode. Direct USB access is not implemented yet:
+// samples come from an IQ file (--replay). See CLAUDE.md.
 package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -20,12 +18,14 @@ import (
 	"slices"
 	"strings"
 	"syscall"
-	"time"
+
+	"golang.org/x/sync/errgroup"
 
 	"github.com/allangood/rtlamr2ha/internal/app"
 	"github.com/allangood/rtlamr2ha/internal/config"
 	"github.com/allangood/rtlamr2ha/internal/decode"
 	"github.com/allangood/rtlamr2ha/internal/meter"
+	"github.com/allangood/rtlamr2ha/internal/mqtt"
 	"github.com/allangood/rtlamr2ha/internal/sdr"
 )
 
@@ -104,14 +104,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, deps conf
 	}
 	logger.Info("configuration loaded", slog.String("file", path), slog.Any("config", cfg))
 
-	if err := serve(ctx, cfg, opts, logger, stdout); err != nil {
+	if err := serve(ctx, cfg, opts, logger); err != nil {
 		logger.Error("stopped", slog.Any("error", err))
 		return 1
 	}
 	return 0
 }
 
-func serve(ctx context.Context, cfg *config.Config, opts options, logger *slog.Logger, stdout io.Writer) error {
+func serve(ctx context.Context, cfg *config.Config, opts options, logger *slog.Logger) error {
 	listen := cfg.General.ListenMode
 	protocols := meter.ListenProtocols
 	var meters []app.MeterKey
@@ -149,49 +149,45 @@ func serve(ctx context.Context, cfg *config.Config, opts options, logger *slog.L
 		slog.Bool("auto_gain", tuning.AutoGain))
 
 	p := &app.Pipeline{Source: src, Decoder: dec, Tuning: &tuning, Meters: meters, Unique: true, Logger: logger}
-
 	readings := make(chan meter.Reading, 100)
+
+	if listen {
+		return listenMode(ctx, p, readings, logger)
+	}
+
+	pub, err := mqtt.New(mqtt.Options{Config: cfg.MQTT, Meters: cfg.Meters, Version: version, Logger: logger})
+	if err != nil {
+		return err
+	}
+	// The pipeline closes readings when its source ends (a replayed file);
+	// the publisher then publishes what is queued, goes offline and returns.
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		defer close(readings)
+		return p.Run(gctx, readings)
+	})
+	g.Go(func() error { return pub.Run(gctx, readings) })
+	return g.Wait()
+}
+
+// listenMode logs each meter in range once, to help users find their IDs.
+// Nothing is published.
+func listenMode(ctx context.Context, p *app.Pipeline, readings chan meter.Reading, logger *slog.Logger) error {
 	done := make(chan error, 1)
 	go func() {
 		done <- p.Run(ctx, readings)
 		close(readings)
 	}()
-
 	seen := map[app.MeterKey]bool{}
-	enc := json.NewEncoder(stdout)
 	for r := range readings {
-		if listen {
-			key := app.MeterKey{Protocol: r.Protocol, ID: r.MeterID}
-			if !seen[key] {
-				seen[key] = true
-				logger.Info("new meter", slog.String("meter_id", r.MeterID),
-					slog.String("protocol", r.Protocol), slog.Uint64("consumption", r.Consumption))
-			}
-			continue
-		}
-		if err := enc.Encode(jsonReading(r)); err != nil {
-			return err
+		key := app.MeterKey{Protocol: r.Protocol, ID: r.MeterID}
+		if !seen[key] {
+			seen[key] = true
+			logger.Info("new meter", slog.String("meter_id", r.MeterID),
+				slog.String("protocol", r.Protocol), slog.Uint64("consumption", r.Consumption))
 		}
 	}
 	return <-done
-}
-
-type readingJSON struct {
-	MeterID     string         `json:"meter_id"`
-	Protocol    string         `json:"protocol"`
-	Consumption uint64         `json:"consumption"`
-	Time        string         `json:"time"`
-	Attributes  map[string]any `json:"attributes"`
-}
-
-func jsonReading(r meter.Reading) readingJSON {
-	return readingJSON{
-		MeterID:     r.MeterID,
-		Protocol:    r.Protocol,
-		Consumption: r.Consumption,
-		Time:        r.Time.Format(time.RFC3339),
-		Attributes:  r.Attributes,
-	}
 }
 
 // logLevel maps a validated config verbosity to a slog level.
