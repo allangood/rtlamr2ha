@@ -19,6 +19,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Vendored upstream files must stay byte-identical (only import paths
+      # changed) so upstream fixes merge cleanly. See its README.
+      - name: Vendored rtlamr unchanged
+        working-directory: internal/decode/rtlamr
+        run: sha256sum -c --quiet UPSTREAM.sha256
+
       - name: Build dev image
         run: scripts/dev build
 

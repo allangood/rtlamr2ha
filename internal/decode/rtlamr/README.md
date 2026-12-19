@@ -18,8 +18,12 @@ Keep this list complete. Upstream files must stay byte-identical except for the 
 2. Added `r900/local_synth.go`: `R900.WithChecksum()`, used by `internal/iqsynth` to build valid
    R900 packets. It is a new file, so it never conflicts with upstream.
 
-Local additions go in new files named `local_*.go`. Do not edit upstream files.
-This directory is excluded from golangci-lint and formatting (`.golangci.yml`).
+Local additions go in new files named `local_*.go`. Do not edit upstream files, and **do not
+run `gofmt -w`/`goimports -w` over this directory**: upstream `protocol/parse.go` is not
+gofmt-clean. This directory is excluded from golangci-lint and formatting (`.golangci.yml`).
+
+`UPSTREAM.sha256` lists the checksum of every upstream file, after the import-path rewrite. CI
+runs `sha256sum -c UPSTREAM.sha256` here, so any accidental edit fails the build.
 
 ## Updating from upstream
 
@@ -30,6 +34,8 @@ for p in crc csv protocol scm scmplus idm netidm r900 r900bcd; do
 done
 grep -rl 'github.com/bemasher/rtlamr/' internal/decode/rtlamr \
   | xargs sed -i 's#github.com/bemasher/rtlamr/#github.com/allangood/rtlamr2ha/internal/decode/rtlamr/#g'
+( cd internal/decode/rtlamr && find . -type f ! -name README.md ! -name 'local_*.go' \
+    ! -name UPSTREAM.sha256 | sort | xargs sha256sum > UPSTREAM.sha256 )
 scripts/golden-reference   # after bumping the rtlamr version in .devcontainer/Dockerfile
 go test ./...
 ```

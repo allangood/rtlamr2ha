@@ -362,7 +362,9 @@ Follow TDD. Every package except the cgo USB wrapper must be testable without ha
 - No package-level mutable state. Pass dependencies explicitly. Any goroutine you start must
   have an owner that waits for it to exit.
 - Keep vendored rtlamr code in its own directory, with a `README` that names the upstream
-  commit and lists every local change, so upstream fixes can still be merged.
+  commit and lists every local change, so upstream fixes can still be merged. **Never run
+  `gofmt -w` or `goimports -w` on `internal/`** as a whole: that rewrites vendored files.
+  Format the packages you changed. CI verifies `internal/decode/rtlamr/UPSTREAM.sha256`.
 
 ## Versioning
 
