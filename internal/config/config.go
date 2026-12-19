@@ -140,7 +140,8 @@ func Load(ctx context.Context, path string, deps Deps) (*Config, error) {
 	p := &parser{}
 	cfg := p.config(raw)
 
-	if !p.failed() {
+	// Listen mode only logs, so it needs no broker.
+	if !p.failed() && !cfg.General.ListenMode {
 		p.resolveBroker(ctx, &cfg.MQTT, deps)
 	}
 	if p.failed() {
@@ -339,8 +340,10 @@ func (p *parser) meters(v any) []Meter {
 		return nil
 	}
 
-	type key struct{ protocol, id string }
-	seen := map[key]int{}
+	// MQTT topics and Home Assistant unique_ids are keyed by meter ID alone
+	// (rtlamr2mqtt compatibility), so an ID may appear only once, even under
+	// different protocols.
+	seen := map[string]int{}
 	var meters []Meter
 	for i, item := range list {
 		path := fmt.Sprintf("meters[%d].", i)
@@ -384,12 +387,13 @@ func (p *parser) meters(v any) []Meter {
 			mt.ForceUpdate = &b
 		}
 
-		if mt.ID != "" && mt.Protocol != "" {
-			k := key{mt.Protocol, mt.ID}
-			if first, dup := seen[k]; dup {
-				p.errorf("%s: duplicate of meters[%d] (%s %s)", strings.TrimSuffix(path, "."), first, mt.Protocol, mt.ID)
+		if mt.ID != "" {
+			if first, dup := seen[mt.ID]; dup {
+				p.errorf("%s: meter ID %s is already used by meters[%d]; each ID can be configured once",
+					strings.TrimSuffix(path, "."), mt.ID, first)
+			} else {
+				seen[mt.ID] = i
 			}
-			seen[k] = i
 		}
 		meters = append(meters, mt)
 	}

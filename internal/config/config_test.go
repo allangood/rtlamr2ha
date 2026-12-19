@@ -318,11 +318,19 @@ meters: [{id: abc, protocol: zigbee}]
 	}
 }
 
-func TestDuplicateIDAcrossProtocolsIsAllowed(t *testing.T) {
-	// Same ID with different protocols are different meters (MeterKey).
-	cfg := mustLoad(t, "c.yaml", "mqtt: {host: h}\nmeters: [{id: 7, protocol: idm}, {id: 7, protocol: netidm}]", noSupervisor(t))
-	if len(cfg.Meters) != 2 {
-		t.Fatalf("meters: %v", cfg.Meters)
+func TestSameIDUnderTwoProtocolsIsRejected(t *testing.T) {
+	// MQTT topics and Home Assistant unique_ids are keyed by meter ID alone
+	// (rtlamr2mqtt compatibility), so two meters with one ID would collide.
+	_, err := load(t, "c.yaml", "mqtt: {host: h}\nmeters: [{id: 7, protocol: idm}, {id: 7, protocol: netidm}]", noSupervisor(t))
+	if err == nil || !strings.Contains(err.Error(), "meters[1]") || !strings.Contains(err.Error(), "meters[0]") {
+		t.Fatalf("err = %v, want duplicate ID error naming both meters", err)
+	}
+}
+
+func TestListenModeNeedsNoBroker(t *testing.T) {
+	cfg := mustLoad(t, "c.yaml", "general: {listen_mode: true}", noSupervisor(t))
+	if !cfg.General.ListenMode || cfg.MQTT.Host != "" {
+		t.Fatalf("config: %+v", cfg)
 	}
 }
 
