@@ -174,6 +174,7 @@ func TestErrors(t *testing.T) {
 		{"missing config", []string{"--config", filepath.Join(t.TempDir(), "none.yaml")}, 2, "read config"},
 		{"no source", []string{"--config", good}, 1, "direct USB is not implemented yet"},
 		{"stray argument", []string{"--config", good, "extra"}, 2, "unexpected arguments"},
+		{"record seconds", []string{"--config", good, "--record", "x", "--record-seconds", "0"}, 2, "--record-seconds"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -222,5 +223,71 @@ meters: [{id: 70123456, protocol: scm+}]
 	}
 	if !strings.Contains(stderr.String(), "all meters read, receiver closed") {
 		t.Errorf("sleep cycle not logged:\n%s", stderr.String())
+	}
+}
+
+// --record saves what the receiver got; replaying the recording decodes the
+// same meters.
+func TestRecordThenReplay(t *testing.T) {
+	cfg := writeConfig(t, "c.yaml", "general: {listen_mode: true}\n")
+	rec := filepath.Join(t.TempDir(), "capture.bin")
+
+	code, _, errOut := runCmd(t, noEnv, "--config", cfg, "--replay", capture(t), "--symbol-length", "32",
+		"--record", rec, "--record-seconds", "60")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	if !strings.Contains(errOut, "recording saved") {
+		t.Errorf("no recording log:\n%s", errOut)
+	}
+
+	original, err := os.ReadFile(capture(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorded, err := os.ReadFile(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The replay pads the end with silence; the recording holds the whole
+	// capture plus that padding.
+	if !bytes.HasPrefix(recorded, original) {
+		t.Fatalf("recording (%d bytes) does not start with the %d replayed bytes", len(recorded), len(original))
+	}
+	meta, err := os.ReadFile(rec + ".json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"sample_rate": 1048576`, `"chip_length": 32`, `"gain": "auto"`} {
+		if !strings.Contains(string(meta), want) {
+			t.Errorf("metadata lacks %s:\n%s", want, meta)
+		}
+	}
+
+	_, _, again := runCmd(t, noEnv, "--config", cfg, "--replay", rec, "--symbol-length", "32")
+	for _, id := range []string{"17569243", "70123456", "33333333", "1550123456"} {
+		if !strings.Contains(again, "meter_id="+id) {
+			t.Errorf("meter %s not found when replaying the recording:\n%s", id, again)
+		}
+	}
+}
+
+func TestRecordLimit(t *testing.T) {
+	// One second at the cl32 sample rate (1048576 S/s) is 2 MiB: more than
+	// the capture, so use a cl8 decoder rate (262144 S/s, 512 KiB/s) to cut
+	// the 742 KiB capture short.
+	cfg := writeConfig(t, "c.yaml", "general: {listen_mode: true}\n")
+	rec := filepath.Join(t.TempDir(), "capture.bin")
+	code, _, errOut := runCmd(t, noEnv, "--config", cfg, "--replay", capture(t), "--symbol-length", "8",
+		"--record", rec, "--record-seconds", "1")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	info, err := os.Stat(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != 262144*2 {
+		t.Fatalf("recorded %d bytes, want exactly 1 s = %d", info.Size(), 262144*2)
 	}
 }
