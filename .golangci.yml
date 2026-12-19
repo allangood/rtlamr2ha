@@ -17,6 +17,10 @@ linters:
         - (net.Conn).Close
         - (net.Listener).Close
         - (*os.File).Close
+        - (io.ReadCloser).Close
+    misspell:
+      ignore-rules:
+        - mosquitto # the MQTT broker, not the insect
   exclusions:
     rules:
       - path: _test\.go

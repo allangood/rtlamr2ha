@@ -29,6 +29,10 @@ type Pipeline struct {
 	Source  sdr.Source
 	Decoder *decode.Decoder
 
+	// Tuning overrides the decoder's tuning (e.g. manual gain). nil uses
+	// Decoder.Tuning().
+	Tuning *sdr.Tuning
+
 	// Meters to report. Empty means listen mode: report every meter.
 	Meters []MeterKey
 
@@ -63,7 +67,11 @@ func (p *Pipeline) Run(ctx context.Context, out chan meter.Reading) error {
 
 	g.Go(func() error {
 		defer close(blocks)
-		err := p.Source.Run(gctx, p.Decoder.Tuning(), p.Decoder.BlockSize(), blocks)
+		tuning := p.Decoder.Tuning()
+		if p.Tuning != nil {
+			tuning = *p.Tuning
+		}
+		err := p.Source.Run(gctx, tuning, p.Decoder.BlockSize(), blocks)
 		if errors.Is(err, sdr.ErrEndOfStream) {
 			return nil
 		}
