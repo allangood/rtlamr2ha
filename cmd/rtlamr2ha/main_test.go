@@ -191,3 +191,36 @@ func TestVersion(t *testing.T) {
 		t.Fatalf("exit %d, out %q", code, out)
 	}
 }
+
+// sleep_for from the config reaches the pipeline: after every meter has
+// reported, the (replayed) receiver closes, and is reopened a second later.
+func TestSleepForFromConfig(t *testing.T) {
+	b := mqtttest.Start(t, "", nil)
+	host, port := hostPort(t, b.Addr)
+	cfg := writeConfig(t, "c.yaml", fmt.Sprintf(`
+general: {sleep_for: 1}
+mqtt: {host: %s, port: %s}
+meters: [{id: 70123456, protocol: scm+}]
+`, host, port))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan int, 1)
+	var stderr bytes.Buffer
+	go func() {
+		done <- run(ctx, []string{"--config", cfg, "--replay", capture(t), "--symbol-length", "32"},
+			&bytes.Buffer{}, &stderr, noEnv)
+	}()
+
+	states := b.WaitFor(0, 2, mqtttest.Topic("rtlamr/70123456/state"))
+	if gap := states[1].At.Sub(states[0].At); gap < 900*time.Millisecond {
+		t.Errorf("second round after %v, want about sleep_for (1s)", gap)
+	}
+	cancel()
+	if code := <-done; code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "all meters read, receiver closed") {
+		t.Errorf("sleep cycle not logged:\n%s", stderr.String())
+	}
+}
