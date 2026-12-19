@@ -39,6 +39,6 @@ Then update the version and commit above.
 ## Upstream changes after v0.9.7 not yet relevant
 
 - `14c9b33` (2026-11-17) "flag: fix tunergainmode behavior when no flags provided". This is a
-  `main.go` change. v0.9.7 sends *manual* gain to rtl_tcp when no gain flag is given. Our
-  `internal/sdr/rtltcp` client sends automatic gain by default (command 0x03, parameter 0), which
-  is the corrected behavior.
+  `main.go` change. v0.9.7 sends *manual* gain to rtl_tcp when no gain flag is given.
+  rtlamr2ha has no rtl_tcp path, but the lesson applies to the USB source: automatic gain must be
+  the default.

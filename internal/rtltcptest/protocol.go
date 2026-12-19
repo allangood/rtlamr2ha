@@ -1,12 +1,15 @@
-// Package rtltcp implements the rtl_tcp wire protocol: a client Source for
-// remote rtl_tcp servers, plus the shared protocol definitions used by the
-// test server in rtltcptest.
+// Package rtltcptest is a fake rtl_tcp server: test tooling only.
+//
+// rtlamr2ha has no rtl_tcp support; it opens the dongle itself. The server
+// exists so the upstream rtlamr binary, which only reads from rtl_tcp, can
+// decode our IQ captures and produce golden-test references (tools/iqserve,
+// scripts/golden-reference).
 //
 // Protocol (from rtl_tcp.c): on connect the server sends a 12-byte header
 // ("RTL0", tuner type, gain count; big endian), then streams raw IQ bytes.
 // The client sends 5-byte commands: 1 byte command, 4 byte big-endian
 // parameter.
-package rtltcp
+package rtltcptest
 
 import (
 	"encoding/binary"
@@ -19,20 +22,10 @@ var Magic = [4]byte{'R', 'T', 'L', '0'}
 
 // Command identifiers, as defined in rtl_tcp.c.
 const (
-	CmdCenterFreq     uint8 = 0x01
-	CmdSampleRate     uint8 = 0x02
-	CmdTunerGainMode  uint8 = 0x03 // 0 = automatic, 1 = manual
-	CmdTunerGain      uint8 = 0x04 // tenths of a dB
-	CmdFreqCorrection uint8 = 0x05 // ppm, int32
-	CmdTunerIfGain    uint8 = 0x06
-	CmdTestMode       uint8 = 0x07
-	CmdAGCMode        uint8 = 0x08
-	CmdDirectSampling uint8 = 0x09
-	CmdOffsetTuning   uint8 = 0x0A
-	CmdRTLXtalFreq    uint8 = 0x0B
-	CmdTunerXtalFreq  uint8 = 0x0C
-	CmdGainByIndex    uint8 = 0x0D
-	CmdBiasTee        uint8 = 0x0E
+	CmdCenterFreq    uint8 = 0x01
+	CmdSampleRate    uint8 = 0x02
+	CmdTunerGainMode uint8 = 0x03 // 0 = automatic, 1 = manual
+	CmdTunerGain     uint8 = 0x04 // tenths of a dB
 )
 
 // Header is the dongle information the server sends on connect.

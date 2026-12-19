@@ -4,12 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"os"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/allangood/rtlamr2ha/internal/sdr/rtltcp/rtltcptest"
 	"github.com/allangood/rtlamr2ha/internal/testfiles"
 )
 
@@ -66,38 +64,9 @@ func TestReplayListenModeLogsEachMeterOnce(t *testing.T) {
 	}
 }
 
-func TestRtlTcpSource(t *testing.T) {
-	// The file streamed by a fake rtl_tcp server, then the connection is held
-	// open: the command keeps running until cancelled.
-	srv := &rtltcptest.Server{Samples: mustRead(t, capture(t)), Then: rtltcptest.Stall}
-	if err := srv.Start("127.0.0.1:0"); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = srv.Close() }()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	var stdout, stderr bytes.Buffer
-	done := make(chan int, 1)
-	go func() {
-		done <- run(ctx, []string{"--rtltcp", srv.Addr(), "--symbol-length", "32",
-			"--meter", "scm+:70123456"}, &stdout, &stderr)
-	}()
-
-	srv.WaitCommands(3)
-	time.Sleep(500 * time.Millisecond) // decode the streamed samples
-	cancel()
-	if code := <-done; code != 0 {
-		t.Fatalf("exit %d: %s", code, stderr.String())
-	}
-	if !strings.Contains(stdout.String(), `"meter_id":"70123456"`) {
-		t.Fatalf("no SCM+ reading:\nstdout: %s\nstderr: %s", stdout.String(), stderr.String())
-	}
-}
-
 func TestUsageErrors(t *testing.T) {
 	cases := [][]string{
 		{}, // no source
-		{"--replay", capture(t), "--rtltcp", "x:1"},  // two sources
 		{"--replay", capture(t), "--meter", "scm"},   // bad meter flag
 		{"--replay", capture(t), "--meter", "foo:1"}, // unknown protocol
 		{"--replay", capture(t), "--verbosity", "loud"},
@@ -108,13 +77,4 @@ func TestUsageErrors(t *testing.T) {
 			t.Errorf("%v: exit 0, want an error", args)
 		}
 	}
-}
-
-func mustRead(t *testing.T, path string) []byte {
-	t.Helper()
-	b, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return b
 }

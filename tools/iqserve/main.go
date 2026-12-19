@@ -1,6 +1,7 @@
-// Command iqserve serves a raw IQ file over the rtl_tcp protocol. Point any
-// rtl_tcp client at it, typically upstream rtlamr to produce golden test
-// references:
+// Command iqserve serves a raw IQ file over the rtl_tcp protocol, so the
+// upstream rtlamr binary (which only reads from rtl_tcp) can decode our test
+// captures and produce golden references. Test tooling only: rtlamr2ha itself
+// has no rtl_tcp support.
 //
 //	iqserve -file testdata/iq/x.bin -listen 127.0.0.1:1234 &
 //	rtlamr -server 127.0.0.1:1234 -format json -symbollength 72 ...
@@ -18,8 +19,8 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/allangood/rtlamr2ha/internal/rtltcptest"
 	"github.com/allangood/rtlamr2ha/internal/sdr"
-	"github.com/allangood/rtlamr2ha/internal/sdr/rtltcp/rtltcptest"
 )
 
 func main() {

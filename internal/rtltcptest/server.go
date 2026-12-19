@@ -1,6 +1,3 @@
-// Package rtltcptest provides a fake rtl_tcp server. It is used by tests and
-// by tools/iqserve to feed recorded IQ files to rtl_tcp clients, including
-// upstream rtlamr when generating golden test references.
 package rtltcptest
 
 import (
@@ -8,8 +5,6 @@ import (
 	"io"
 	"net"
 	"sync"
-
-	"github.com/allangood/rtlamr2ha/internal/sdr/rtltcp"
 )
 
 // After says what the server does once Samples have been sent.
@@ -27,24 +22,23 @@ const (
 // Server is a fake rtl_tcp server. It serves one client at a time. Set the
 // exported fields before Start.
 type Server struct {
-	Header  rtltcp.Header // zero value: valid magic, tuner 5 (R820T), 29 gains
-	Samples []byte        // streamed right after the header
+	Header  Header // zero value: valid magic, tuner 5 (R820T), 29 gains
+	Samples []byte // streamed right after the header
 	Then    After
 
 	ln       net.Listener
 	wg       sync.WaitGroup
 	mu       sync.Mutex
 	conns    map[net.Conn]struct{}
-	commands []rtltcp.Command
-	accepts  int
+	commands []Command
 	closed   bool
 	cmdCond  *sync.Cond
 }
 
 // Start listens on addr ("127.0.0.1:0" for a free port) and serves clients.
 func (s *Server) Start(addr string) error {
-	if s.Header == (rtltcp.Header{}) {
-		s.Header = rtltcp.Header{Magic: rtltcp.Magic, Tuner: 5, GainCount: 29}
+	if s.Header == (Header{}) {
+		s.Header = Header{Magic: Magic, Tuner: 5, GainCount: 29}
 	}
 	var lc net.ListenConfig
 	ln, err := lc.Listen(context.Background(), "tcp", addr)
@@ -77,28 +71,21 @@ func (s *Server) Close() error {
 }
 
 // Commands returns the commands received so far, from all clients.
-func (s *Server) Commands() []rtltcp.Command {
+func (s *Server) Commands() []Command {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]rtltcp.Command(nil), s.commands...)
+	return append([]Command(nil), s.commands...)
 }
 
 // WaitCommands blocks until at least n commands were received or the server
 // is closed, and returns them.
-func (s *Server) WaitCommands(n int) []rtltcp.Command {
+func (s *Server) WaitCommands(n int) []Command {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for len(s.commands) < n && !s.closed {
 		s.cmdCond.Wait()
 	}
-	return append([]rtltcp.Command(nil), s.commands...)
-}
-
-// Accepts returns how many client connections were accepted.
-func (s *Server) Accepts() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.accepts
+	return append([]Command(nil), s.commands...)
 }
 
 func (s *Server) serve() {
@@ -115,7 +102,6 @@ func (s *Server) serve() {
 			return
 		}
 		s.conns[conn] = struct{}{}
-		s.accepts++
 		s.mu.Unlock()
 
 		s.handle(conn)
@@ -132,13 +118,13 @@ func (s *Server) handle(conn net.Conn) {
 	cmdDone := make(chan struct{})
 	go func() {
 		defer close(cmdDone)
-		var b [rtltcp.CommandSize]byte
+		var b [CommandSize]byte
 		for {
 			if _, err := io.ReadFull(conn, b[:]); err != nil {
 				return
 			}
 			s.mu.Lock()
-			s.commands = append(s.commands, rtltcp.DecodeCommand(b))
+			s.commands = append(s.commands, DecodeCommand(b))
 			s.cmdCond.Broadcast()
 			s.mu.Unlock()
 		}
