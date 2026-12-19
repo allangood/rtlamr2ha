@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Run commands inside the rtlamr2ha development container.
+#
+#   scripts/dev                     interactive shell
+#   scripts/dev go test ./...       run a command
+#   scripts/dev build               (re)build the dev image
+#   scripts/dev clean-cache         delete the Go module/build cache volume
+#
+# Works with Docker and with (rootless) Podman, including Podman installed as
+# `docker`. The image is rebuilt automatically when .devcontainer/Dockerfile
+# changes.
+#
+# Environment:
+#   DEV_ENGINE=docker|podman   force the container engine
+#   DEV_USB=0                  do not pass /dev/bus/usb through
+#   DEV_ARGS="..."             extra arguments for `<engine> run`
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+IMAGE="localhost/rtlamr2ha-dev:latest"
+CACHE_VOLUME="rtlamr2ha-dev-cache"
+DOCKERFILE="$ROOT/.devcontainer/Dockerfile"
+
+ENGINE="${DEV_ENGINE:-}"
+if [[ -z "$ENGINE" ]]; then
+  if command -v podman >/dev/null 2>&1; then ENGINE=podman
+  elif command -v docker >/dev/null 2>&1; then ENGINE=docker
+  else echo "scripts/dev: neither podman nor docker found" >&2; exit 1
+  fi
+fi
+IS_PODMAN=0
+if [[ "$ENGINE" == podman ]] || "$ENGINE" --version 2>/dev/null | grep -qi podman; then
+  IS_PODMAN=1
+fi
+
+dockerfile_hash() { sha256sum "$DOCKERFILE" | cut -c1-16; }
+
+build_image() {
+  echo "scripts/dev: building $IMAGE with $ENGINE ..." >&2
+  "$ENGINE" build \
+    --label "rtlamr2ha.dev.hash=$(dockerfile_hash)" \
+    -t "$IMAGE" -f "$DOCKERFILE" "$ROOT/.devcontainer" >&2
+}
+
+ensure_image() {
+  local current
+  current="$("$ENGINE" image inspect -f '{{ index .Config.Labels "rtlamr2ha.dev.hash" }}' "$IMAGE" 2>/dev/null || true)"
+  if [[ "$current" != "$(dockerfile_hash)" ]]; then
+    build_image
+  fi
+}
+
+case "${1:-}" in
+  build) build_image; exit 0 ;;
+  clean-cache) "$ENGINE" volume rm -f "$CACHE_VOLUME"; exit 0 ;;
+esac
+
+ensure_image
+
+run_args=(run --rm --init
+  -v "$CACHE_VOLUME:/cache"
+  -w /workspace
+  --hostname rtlamr2ha-dev
+)
+
+if [[ $IS_PODMAN -eq 1 ]]; then
+  # Rootless Podman maps container root to the host user, so files created in
+  # /workspace are owned by you. :Z is harmless without SELinux.
+  run_args+=(-v "$ROOT:/workspace:Z")
+else
+  run_args+=(-v "$ROOT:/workspace" --user "$(id -u):$(id -g)")
+fi
+
+# The old Python project, read-only, for porting behavior and test cases.
+if [[ -d "$ROOT/../rtlamr2mqtt" ]]; then
+  run_args+=(-v "$(cd "$ROOT/../rtlamr2mqtt" && pwd):/reference/rtlamr2mqtt:ro")
+fi
+
+# RTL-SDR dongle access, when the host has USB.
+if [[ "${DEV_USB:-1}" != 0 && -d /dev/bus/usb ]]; then
+  run_args+=(--device /dev/bus/usb)
+  [[ $IS_PODMAN -eq 1 ]] && run_args+=(--group-add keep-groups)
+fi
+
+[[ -t 0 && -t 1 ]] && run_args+=(-it)
+
+# shellcheck disable=SC2206  # word splitting of DEV_ARGS is intended
+[[ -n "${DEV_ARGS:-}" ]] && run_args+=(${DEV_ARGS})
+
+if [[ $# -eq 0 ]]; then
+  set -- bash
+fi
+
+exec "$ENGINE" "${run_args[@]}" "$IMAGE" "$@"

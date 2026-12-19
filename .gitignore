@@ -1,0 +1,12 @@
+/bin/
+/dist/
+*.test
+*.out
+coverage.*
+/testdata/iq/*.tmp
+.vscode/*
+!.vscode/extensions.json
+
+# Test captures and references: local only, recreate with
+#   scripts/dev scripts/golden-reference
+/testdata/

@@ -1,0 +1,26 @@
+{
+  "name": "rtlamr2ha",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": "."
+  },
+  "workspaceFolder": "/workspace",
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind",
+  "mounts": [
+    "source=rtlamr2ha-dev-cache,target=/cache,type=volume",
+    "source=${localWorkspaceFolder}/../rtlamr2mqtt,target=/reference/rtlamr2mqtt,type=bind,readonly"
+  ],
+  "runArgs": ["--init", "--hostname", "rtlamr2ha-dev"],
+  "customizations": {
+    "vscode": {
+      "extensions": ["golang.go", "timonwong.shellcheck"],
+      "settings": {
+        "go.toolsManagement.checkForUpdates": "off",
+        "go.lintTool": "golangci-lint",
+        "go.lintFlags": ["--fast-only"],
+        "editor.formatOnSave": true,
+        "files.trimTrailingWhitespace": true
+      }
+    }
+  }
+}
