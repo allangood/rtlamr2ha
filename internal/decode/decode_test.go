@@ -3,6 +3,7 @@ package decode
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"os"
 	"reflect"
 	"slices"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/allangood/rtlamr2ha/internal/decode/rtlamr/r900"
 	"github.com/allangood/rtlamr2ha/internal/iqsynth"
 	"github.com/allangood/rtlamr2ha/internal/meter"
 	"github.com/allangood/rtlamr2ha/internal/sdr"
@@ -261,4 +263,64 @@ func TestAttributesMatchRtlamr2mqttEncoding(t *testing.T) {
 
 func joinLines(lines []string) string {
 	return "  " + strings.Join(lines, "\n  ")
+}
+
+func TestResetDiscardsPartialPacket(t *testing.T) {
+	// The first half of a packet, a Reset (the receiver was reopened), then
+	// unrelated samples: the half packet must not be completed with them.
+	d, err := New([]string{meter.SCM}, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := iqsynth.NewCapture(32, 1, 0)
+	c.Chips(iqsynth.SCM{ID: 5, Type: 7, Consumption: 1}.Chips())
+	iq := c.Bytes()
+	bs := d.BlockSize()
+	for len(iq)%bs != 0 {
+		iq = append(iq, sdr.Silence)
+	}
+	half := (len(iq) / bs / 2) * bs
+
+	var msgs []Message
+	for off := 0; off < half; off += bs {
+		msgs = append(msgs, d.Decode(iq[off:off+bs])...)
+	}
+	d.Reset()
+	rest := iq[half:]
+	for i := 0; i < d.FlushBytes(); i++ {
+		rest = append(rest, sdr.Silence)
+	}
+	for len(rest)%bs != 0 {
+		rest = append(rest, sdr.Silence)
+	}
+	for off := 0; off < len(rest); off += bs {
+		msgs = append(msgs, d.Decode(rest[off:off+bs])...)
+	}
+	if len(msgs) != 0 {
+		t.Fatalf("decoded %d messages across a Reset", len(msgs))
+	}
+
+	// And the decoder still works after a Reset.
+	if n := len(decodeFile(t, d, c.Bytes())); n != 1 {
+		t.Fatalf("after Reset: %d messages, want 1", n)
+	}
+}
+
+func TestMeterIDZeroIsNotAReading(t *testing.T) {
+	// An all-zero R900 frame is a valid Reed-Solomon codeword: noise or a
+	// cold-started buffer can produce it. It must not become a reading.
+	d, err := New([]string{meter.R900}, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := iqsynth.NewCapture(32, 1, 0)
+	c.Silence(5000)
+	c.Chips(iqsynth.R900Chips(r900.R900{}))
+	msgs := decodeFile(t, d, c.Bytes())
+	if len(msgs) != 1 || msgs[0].MeterID() != 0 {
+		t.Fatalf("setup: decoded %d messages", len(msgs))
+	}
+	if _, err := ToReading(msgs[0], time.Now()); !errors.Is(err, ErrNoMeterID) {
+		t.Fatalf("ToReading = %v, want ErrNoMeterID", err)
+	}
 }

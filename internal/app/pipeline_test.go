@@ -152,7 +152,7 @@ func (f failingSource) Run(context.Context, sdr.Tuning, int, chan<- []byte) erro
 func TestPipelineReturnsSourceError(t *testing.T) {
 	dec, _ := decode.New([]string{meter.SCM}, 32)
 	boom := errors.New("usb exploded")
-	p := &Pipeline{Source: failingSource{boom}, Decoder: dec}
+	p := &Pipeline{Source: failingSource{boom}, Decoder: dec, Backoff: []time.Duration{}} // no retries
 
 	err := p.Run(context.Background(), make(chan meter.Reading, 1))
 	if !errors.Is(err, boom) {

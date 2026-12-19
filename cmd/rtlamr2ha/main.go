@@ -148,7 +148,11 @@ func serve(ctx context.Context, cfg *config.Config, opts options, logger *slog.L
 		slog.Uint64("sample_rate", uint64(tuning.SampleRate)),
 		slog.Bool("auto_gain", tuning.AutoGain))
 
-	p := &app.Pipeline{Source: src, Decoder: dec, Tuning: &tuning, Meters: meters, Unique: true, Logger: logger}
+	p := &app.Pipeline{
+		Source: src, Decoder: dec, Tuning: &tuning, Meters: meters, Unique: true, Logger: logger,
+		SleepFor: cfg.General.SleepFor, // 0 in listen mode (config)
+		Watchdog: cfg.General.WatchdogTimeout,
+	}
 	readings := make(chan meter.Reading, 100)
 
 	if listen {

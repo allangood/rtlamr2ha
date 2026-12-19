@@ -88,7 +88,8 @@ IQ file ───────►│  └─ FileSource  (replay, tests)      │
 ✓ internal/decode/          wrapper: protocol selection, tuning, cross-block dedupe, Message → Reading
 ✓ internal/decode/rtlamr/   vendored upstream rtlamr v0.9.7 decoders (see its README; do not edit)
 ✓ internal/meter/           Reading type, protocol names, Format (format_number)
-✓ internal/app/             Pipeline: source → decoder → (protocol, ID) filter → unique → readings
+✓ internal/app/             Pipeline: rounds of source → decoder → (protocol, ID) filter → unique;
+                            sleep cycle, watchdog, restart backoff, wedged-receiver detection
 ✓ internal/rtltcptest/      fake rtl_tcp server: TEST TOOLING ONLY (feeds upstream rtlamr)
 ✓ internal/testfiles/       locate local testdata/ captures, fail with instructions if missing
 ✓ internal/iqsynth/         synthetic IQ captures with chosen field values, for every protocol
@@ -140,14 +141,25 @@ kill `rtl_tcp`. In-process you cannot kill a blocked C call, so **design recover
 
 - Read samples with `rtlsdr_read_async` on a dedicated goroutine. Pin it with
   `runtime.LockOSThread` if needed. Stop it with `rtlsdr_cancel_async`.
-- **Watchdog** (`general.watchdog_timeout`, seconds, 0 = off). Two separate signals:
-  1. *No samples* for N seconds: the USB read is stuck. Cancel async, close the device,
-     reset USB, reopen.
-  2. *Samples flowing but no decoded readings* for N seconds: the receiver is likely detuned
-     or wedged. Re-tune (set frequency and sample rate again) or reopen the device.
-- Recovery ladder: re-tune → close/reopen → USB reset (`libusb_reset_device`) → reopen with
-  backoff `[2, 5, 10, 20, 30]`s. If every step fails, **exit non-zero** and let
-  Supervisor or Docker restart the container. A clean crash beats a silent hang.
+- **Split of responsibilities (implemented in `internal/app`, #5):** the `Pipeline` runs the
+  source in *rounds*. Each round is one `Source.Run`, which opens the device, and the device
+  is closed when it returns. A round ends when:
+  - every meter has reported (sleep cycle), or
+  - the **watchdog** fires: no configured meter (any meter in listen mode) was *decoded* for
+    `watchdog_timeout`. Repeats suppressed by the unique filter still count, since they prove
+    reception. Meters that aren't configured don't count. Or
+  - the source returns an error.
+
+  Failed rounds (watchdog or error) are restarted after `[2, 5, 10, 20, 30]` s. One more
+  failure and `Run` returns an error, so the process **exits non-zero** and
+  Supervisor/Docker restarts the container. A round that heard a meter resets the count. A
+  source that does not return within `StopTimeout` (10 s) of being cancelled is **wedged**:
+  fatal at once. A clean crash beats a silent hang.
+- **The USB source's own job:** return an error when no *samples* arrive for a few seconds
+  (stuck USB read; the rtl_tcp client used 5 s). Then the pipeline restarts it. Inside one
+  `Run`, it may also try to recover in place: re-tune → close/reopen → USB reset
+  (`libusb_reset_device`). It must make `Run` return promptly when cancelled, or the pipeline
+  declares it wedged.
 - After a USB reset the device can drop out of enumeration for a moment. Retry the lookup
   for a few hundred ms before giving up (lesson from `usb_utils.reset_usb_device`).
 - If `rtlsdr_cancel_async` itself hangs past a deadline, log it and exit. Do not leak a stuck thread.
@@ -157,6 +169,8 @@ kill `rtl_tcp`. In-process you cannot kill a blocked C call, so **design recover
 When `sleep_for > 0`: once every configured meter has reported, close the SDR device, wait
 `sleep_for` seconds (cancellable by context), then reopen and tune. This replaces the old
 "kill both processes, restart, tickle" sequence. Listen mode forces `sleep_for = 0`.
+Implemented as pipeline rounds (see above). Each round starts with a fresh unique filter
+(rtlamr2mqtt restarted rtlamr, which cleared it) and a fresh decoder (`Decoder.Reset`).
 
 ### Listen mode (`general.listen_mode`)
 
@@ -374,6 +388,11 @@ Follow TDD. Every package except the cgo USB wrapper must be testable without ha
   field values. Use them for pipeline tests and edge cases (block boundaries, end of stream,
   repeats). They complement real captures but do not replace them: the synthesizer and the
   decoder could share a misunderstanding of a protocol.
+- **Decoder facts:** `Decoder.Reset` *rebuilds* the decoder. The R900 parser keeps its own
+  sample history, and splicing it onto zeroed buffers decodes an all-zero frame, which is a
+  valid R900 codeword. Readings with meter ID 0 are dropped (`decode.ErrNoMeterID`). The
+  wrapped upstream `protocol.Decoder` is held by pointer and must never be copied, because
+  parsers keep a pointer to it.
 - **Flushing:** a packet is only reported once the longest enabled packet length has passed
   its preamble. Finite streams need `Decoder.FlushBytes()` of trailing silence
   (`FileSource.PadBytes`). Tests that build their own streams must pad the same way.
@@ -381,7 +400,11 @@ Follow TDD. Every package except the cgo USB wrapper must be testable without ha
   Build it early, because it feeds the golden tests.
 - **Pipeline:** drive `internal/app` with a fake `Source` (IQ file or synthetic) and a fake sink.
   Test the sleep cycle, the watchdog triggers, drop-oldest backpressure and shutdown with
-  short timeouts. Inject a clock where timing matters. Avoid `time.Sleep` in tests.
+  short timeouts. Timing is tested with real time and short configurable durations (ms):
+  `Backoff`, `StopTimeout`, `SleepFor`, `Watchdog`, `RetryDelay`. Tests wait for *events*
+  (readings, messages, source runs) with deadlines, not fixed sleeps. Scripted fake sources
+  (`internal/app/supervise_test.go`) cover each `Source.Run` outcome. Stress-run timing tests
+  (`-race -count=15+`) before merging changes to them.
 - **MQTT:** test payloads and topics as pure functions (golden JSON). Test connection behavior
   (LWT, reconnect, re-discovery on `homeassistant/status = online`) against an in-process
   broker (for example `mochi-mqtt/server`), not a mock.
@@ -435,12 +458,13 @@ Every increment is its own PR, merged when CI is green.
   rtlamr2mqtt timing rules, plus the `expire_after` refresh. The binary publishes to MQTT
   (end-to-end tests go from an IQ file to MQTT messages). Checked against real Mosquitto,
   including the last will.
+- #5: receiver supervision in `internal/app`: sleep cycle, watchdog, restart backoff with
+  give-up, and wedged-receiver detection. Plus `Decoder.Reset` and the ID 0 guard.
 
 **Next, in order:**
-1. Sleep cycle and watchdog in `internal/app`, using fake sources and an injected clock.
-2. `--record` mode.
-3. `internal/sdr/usb` (cgo + librtlsdr), which needs a dongle on the dev host for anything beyond
+1. `--record` mode.
+2. `internal/sdr/usb` (cgo + librtlsdr), which needs a dongle on the dev host for anything beyond
    compiling. The wedged-USB recovery design above applies.
-4. `addon/` packaging, multi-arch build.
+3. `addon/` packaging, multi-arch build.
 
-The current dev host has no USB, so steps 1–2 come first.
+The current dev host has no USB, so step 1 comes first.

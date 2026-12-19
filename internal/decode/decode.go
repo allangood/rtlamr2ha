@@ -31,7 +31,12 @@ type Message struct {
 
 // Decoder decodes sample blocks. It is not safe for concurrent use.
 type Decoder struct {
-	dec    protocol.Decoder
+	protocols  []string
+	chipLength int
+
+	// dec is a pointer: parsers keep a pointer to the decoder they were
+	// registered with (R900 reads its buffers), so it must never be copied.
+	dec    *protocol.Decoder
 	tuning sdr.Tuning
 
 	// Digests of messages from the previous and current block. A packet that
@@ -55,7 +60,8 @@ func New(protocols []string, chipLength int) (*Decoder, error) {
 		}
 	}
 
-	dec := protocol.NewDecoder()
+	dec := new(protocol.Decoder)
+	*dec = protocol.NewDecoder()
 	var minFreq, maxFreq uint32
 	// Register in canonical order so the configuration is deterministic
 	// (upstream iterates a map here).
@@ -78,7 +84,9 @@ func New(protocols []string, chipLength int) (*Decoder, error) {
 	dec.Allocate()
 
 	return &Decoder{
-		dec: dec,
+		protocols:  slices.Clone(protocols),
+		chipLength: chipLength,
+		dec:        dec,
 		tuning: sdr.Tuning{
 			// Upstream uses the last registered protocol's frequency. With
 			// R900 (912.38 MHz) and the ERT protocols (912.60 MHz) enabled
@@ -108,6 +116,21 @@ func (d *Decoder) FlushBytes() int {
 	return (n + bs - 1) / bs * bs
 }
 
+// Reset forgets all stream state (buffered samples and recently reported
+// messages). Call it when the stream restarts, e.g. the receiver reopened,
+// so samples from before are not spliced onto new ones.
+//
+// The decoder is rebuilt: some parsers (R900) keep their own sample history,
+// unreachable from here, and splicing it onto zeroed buffers decodes
+// garbage (an all-zero R900 frame is a valid codeword).
+func (d *Decoder) Reset() {
+	fresh, err := New(d.protocols, d.chipLength)
+	if err != nil {
+		panic(fmt.Sprintf("decode: rebuilding a valid decoder failed: %v", err)) // cannot happen
+	}
+	*d = *fresh
+}
+
 // Decode processes the next block of the stream and returns the messages
 // completed in it. Blocks must be consecutive and exactly BlockSize bytes.
 func (d *Decoder) Decode(block []byte) []Message {
@@ -128,6 +151,9 @@ func (d *Decoder) Decode(block []byte) []Message {
 	d.prev, d.next = d.next, d.prev
 	return out
 }
+
+// ErrNoMeterID is returned by ToReading for messages with meter ID 0.
+var ErrNoMeterID = errors.New("message has meter ID 0")
 
 // ToReading converts a message to a protocol-independent reading.
 func ToReading(m Message, at time.Time) (meter.Reading, error) {
@@ -153,6 +179,13 @@ func ToReading(m Message, at time.Time) (meter.Reading, error) {
 		proto, id, consumption, idKey, consKey = meter.R900BCD, msg.ID, uint64(msg.Consumption), "ID", "Consumption"
 	default:
 		return meter.Reading{}, fmt.Errorf("unsupported message type %T", m.Message)
+	}
+
+	if id == 0 {
+		// No real meter uses ID 0 (and config rejects it). Upstream's SCM
+		// parser drops it; R900's does not, and an all-zero R900 frame is a
+		// valid codeword, so noise can produce one.
+		return meter.Reading{}, ErrNoMeterID
 	}
 
 	attrs, err := attributes(m.Message)
