@@ -1,0 +1,22 @@
+---
+configuration:
+  general:
+    name: General
+    description: >-
+      sleep_for: seconds to pause the receiver after every meter has reported (0 = read
+      continuously). watchdog_timeout: restart the receiver if none of your meters is heard for
+      this many seconds (0 = off). device_id: which RTL-SDR to use when several are plugged in
+      (0 = first). gain: tuner gain in dB; leave empty for automatic gain. listen_mode: log
+      every meter in range instead of publishing, to find your meter IDs.
+  mqtt:
+    name: MQTT
+    description: >-
+      Leave host, port, user and password empty to use the Mosquitto broker add-on
+      automatically. base_topic is the root of the state topics; keep "rtlamr" to stay
+      compatible with rtlamr2mqtt entities.
+  meters:
+    name: Meters
+    description: >-
+      Your meters: id and protocol (scm, scm+, idm, netidm, r900, r900bcd) identify each one.
+      Use listen_mode to find them. format writes the reading with '#' as digits, for example
+      "######.###".

@@ -100,7 +100,10 @@ IQ file ───────►│  └─ FileSource  (replay, tests)      │
 ✓ tools/iqserve/            serve an IQ file over rtl_tcp (feeds upstream rtlamr for references)
 ✓ tools/iqsynth/            write the synthetic golden captures
 ✓ testdata/iq/              captures + upstream rtlamr references; LOCAL ONLY, not in git
-  addon/                    HA add-on files: config.yaml, Dockerfile, DOCS.md, icon
+✓ addon/                    HA add-on: config.yaml (options schema, image), DOCS.md, CHANGELOG, icon
+✓ repository.yaml           makes this GitHub repo an add-on repository
+✓ Dockerfile                RELEASE image (cross-compiled, glibc-only binary); dev image is .devcontainer/
+✓ scripts/image-smoke-test  release image end to end against a real Mosquitto (Docker or Podman)
 ✓ rtlamr2ha.example.yaml    documented example config (a test loads it, keep it warning-free)
 ```
 
@@ -453,18 +456,37 @@ Follow TDD. Every package except the cgo USB wrapper must be testable without ha
   `gofmt -w` or `goimports -w` on `internal/`** as a whole: that rewrites vendored files.
   Format the packages you changed. CI verifies `internal/decode/rtlamr/UPSTREAM.sha256`.
 
-## Versioning
+## Versioning and Releases
 
-Date-based `YYYY.M.D`, same as rtlamr2mqtt. Inject the version at build time with
-`-ldflags "-X main.version=..."` and mirror it in `addon/config.yaml`.
+Date-based `YYYY.M.D`, same as rtlamr2mqtt. The version lives in `addon/config.yaml` and is
+injected at build time (`--build-arg VERSION` → `-ldflags "-X main.version=..."`).
+
+**Release process:** bump `addon/config.yaml` `version` and add an `addon/CHANGELOG.md` entry
+in a PR. After it merges, publish a GitHub release whose tag equals that version.
+`.github/workflows/release.yml` then checks the tag, builds natively on amd64 and arm64
+runners, runs `scripts/image-smoke-test`, and pushes to GHCR:
+`ghcr.io/allangood/{amd64,aarch64}-rtlamr2ha:<version>` (what the add-on installs) and the
+multi-arch `ghcr.io/allangood/rtlamr2ha:<version>` / `:latest`. Publishing is the user's
+decision: never create a release or push images without being asked.
+
+## Release Image
+
+- `./Dockerfile` cross-compiles in a `$BUILDPLATFORM` stage. libusb (from source, **no
+  udev**, checksum-pinned) and librtlsdr (`rtlsdr_static`) are built as static libraries and
+  linked through `pkg-config --static`. The binary needs only glibc (verified: `NEEDED
+  libc.so.6` only). The final stage on `debian:trixie-slim` has **no `RUN`**, so any arch
+  builds on any host without emulation. The dev host has no binfmt/QEMU.
+- CI builds and smoke-tests the image natively on `ubuntu-latest` (amd64) and
+  `ubuntu-24.04-arm` (arm64), and cross-builds arm64 from amd64. The add-on is linted with
+  `frenck/action-addon-linter`.
+- `internal/config` tests check `addon/config.yaml`: every schema key must be understood by
+  the loader (and none may be obsolete), and the default options must load cleanly.
 
 ## Open Decisions (resolve before the code they affect)
 
-1. **Static linking vs shipped `.so`** for librtlsdr and libusb in the add-on image, and the
-   cross-compilation approach (Docker buildx per arch vs `zig cc`).
-2. **HA REST API sink** (no broker needed), described in the design notes. Out of scope for v1.
+1. **HA REST API sink** (no broker needed), described in the design notes. Out of scope for v1.
    Keep the publisher behind an interface so it can be added later.
-3. **Multiple dongles / multi-band** support. Out of scope for v1. Do not design it out.
+2. **Multiple dongles / multi-band** support. Out of scope for v1. Do not design it out.
 
 ## Status and Next Steps
 
@@ -489,6 +511,12 @@ Every increment is its own PR, merged when CI is green.
 - #7: `internal/sdr/usb`: the dongle source. Tested with a fake device plus the real librtlsdr
   without a dongle. **Not yet run against hardware** (`TestHardware`, see above).
 
-**Next, in order:**
-1. `addon/` packaging, multi-arch build, user-facing README/DOCS.
-2. On hardware: `TestHardware`, then a real end-to-end run. Add a USB reset only if needed.
+- #8: release image (cross-compiled, static libusb/librtlsdr), Home Assistant add-on
+  (`addon/`, `repository.yaml`), user README, CI image smoke tests on amd64 + arm64, and an
+  inert release workflow.
+
+**Next (needs the user or hardware):**
+1. On hardware: `TestHardware`, then a real end-to-end run (`--record` a capture of real
+   meters for `testdata/`). Add a USB reset only if needed.
+2. First release, when the user decides: version bump PR, then a GitHub release (see
+   *Versioning and Releases*). GHCR packages may need to be set to public once.

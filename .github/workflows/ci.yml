@@ -49,3 +49,41 @@ jobs:
 
       - name: Build without cgo
         run: scripts/dev env CGO_ENABLED=0 go build -o /tmp/rtlamr2ha ./cmd/rtlamr2ha
+
+  # The release image (./Dockerfile), built and run natively on both
+  # architectures the add-on supports, then checked end to end against a
+  # real Mosquitto broker.
+  image:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      DEV_ENGINE: docker
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build image (${{ matrix.arch }})
+        run: docker build --build-arg VERSION=ci-${{ github.sha }} -t rtlamr2ha:ci .
+
+      - name: Smoke test (${{ matrix.arch }})
+        run: scripts/image-smoke-test rtlamr2ha:ci
+
+      # The cross-compiling path (no emulation): build the other arch too.
+      - name: Cross-build arm64 from amd64
+        if: matrix.arch == 'amd64'
+        run: docker buildx build --platform linux/arm64 --build-arg VERSION=ci .
+
+  addon-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: frenck/action-addon-linter@v2.21.3
+        with:
+          path: "./addon"
