@@ -10,8 +10,6 @@ arch:
   - aarch64
 # Built and published by .github/workflows/release.yml.
 image: "ghcr.io/allangood/{arch}-rtlamr2ha"
-startup: application
-boot: auto
 # Stopping is quick (close the dongle, publish "offline"); 30 s is generous.
 timeout: 30
 usb: true
