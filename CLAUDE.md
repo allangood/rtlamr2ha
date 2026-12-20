@@ -569,6 +569,11 @@ Every increment is its own PR, merged when CI is green.
   can heal (receiver, missing dongle, Supervisor broker lookup), `MaxListen` for the sleep
   cycle, a dropped-samples warning, old `bus:device` `device_id` tolerated.
 
+- #12: **first release, 2026.12.20** (2026-12-20). `release.yml` built, smoke-tested and pushed
+  `ghcr.io/allangood/{amd64,aarch64}-rtlamr2ha:2026.12.20` and the multi-arch
+  `rtlamr2ha:2026.12.20` / `:latest`. The GHCR packages are public (anonymous pulls work), so
+  nothing needed changing by hand.
+
 **Next (needs the user or hardware):**
 1. **Real meter captures come from users.** The dev machine has a dongle but **no compatible
    meter in range** (checked with upstream rtlamr too), so real-meter golden tests wait for
@@ -576,5 +581,5 @@ Every increment is its own PR, merged when CI is green.
    the upstream SCM sample and the parity tests against the rtlamr binary. Add a USB reset
    only if a field report shows it is needed. Still testable here on request: unplugging the
    dongle while running (needs the user's hands).
-2. First release, when the user decides: version bump PR, then a GitHub release (see
-   *Versioning and Releases*). GHCR packages may need to be set to public once.
+2. Field reports from the first release: watch this repo's issues (and the sibling's) for
+   hardware behavior the dev machine cannot show.
