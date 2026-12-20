@@ -583,6 +583,8 @@ Every increment is its own PR, merged when CI is green.
 - #14: field report from the user's test HA: a silent log after `[R82XX] PLL not locked!`.
   The receiver was fine, but nothing said so. Added the `receiving samples` line, the
   `receiver alive` heartbeat and a DOCS.md troubleshooting entry for the PLL line.
+  CI also caught a race in `usb.Source`: when the read failed, `select` could pick the error
+  over chunks already queued and drop real samples. Those chunks are now handed on first.
 
 **Next (needs the user or hardware):**
 1. **Real meter captures come from users.** The dev machine has a dongle but **no compatible

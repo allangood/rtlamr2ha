@@ -184,16 +184,20 @@ func TestNoSamplesIsAnError(t *testing.T) {
 
 func TestDeviceGoneIsAnError(t *testing.T) {
 	// read_async returns on its own: the dongle was unplugged or failed.
+	// The samples queued before the failure are real and still delivered,
+	// even when the error and the chunks are ready at the same moment.
 	dev := newFake(func(cb func([]byte), _ <-chan struct{}) error {
-		cb(make([]byte, 8))
+		for range 5 {
+			cb(make([]byte, 8))
+		}
 		return errors.New("libusb error -4")
 	})
 	res := run(t, source(dev), tuning, 8, 0)
 	if res.err == nil || !strings.Contains(res.err.Error(), "-4") {
 		t.Fatalf("Run = %v, want the read error", res.err)
 	}
-	if len(res.blocks) != 1 {
-		t.Errorf("%d blocks before the failure, want 1", len(res.blocks))
+	if len(res.blocks) != 5 {
+		t.Errorf("%d blocks before the failure, want 5", len(res.blocks))
 	}
 	if !dev.closed {
 		t.Error("device not closed")
