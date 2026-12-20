@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2026.12.21
 
 - The log shows `receiving samples` once the dongle streams, so a working receiver with no
   meter in range is no longer a silent log.

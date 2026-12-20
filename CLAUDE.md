@@ -585,6 +585,7 @@ Every increment is its own PR, merged when CI is green.
   `receiver alive` heartbeat and a DOCS.md troubleshooting entry for the PLL line.
   CI also caught a race in `usb.Source`: when the read failed, `select` could pick the error
   over chunks already queued and drop real samples. Those chunks are now handed on first.
+- #15: release 2026.12.21 with #14, so the user's test HA shows the new log lines.
 
 **Next (needs the user or hardware):**
 1. **Real meter captures come from users.** The dev machine has a dongle but **no compatible
