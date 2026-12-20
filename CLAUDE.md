@@ -519,9 +519,15 @@ Every increment is its own PR, merged when CI is green.
   requested, no drops, clean cancel); its rate is now timed from the first block, because
   opening and tuning take a few hundred ms. Listen mode and `--record` work on the dongle.
   No meter was in range: upstream rtlamr via rtl_tcp heard none either in the same 90 s.
+  Watchdog restarts on the dongle: six rounds of open → stream → close with the 2/5/10/20/30 s
+  backoff, then a clean give-up (no hang, no wedged cancel).
 
 **Next (needs the user or hardware):**
-1. Real meters: a listen-mode run where meters are in range, then `--record` a capture of
-   them for `testdata/` golden tests. Add a USB reset only if hardware shows it is needed.
+1. **Real meter captures come from users.** The dev machine has a dongle but **no compatible
+   meter in range** (checked with upstream rtlamr too), so real-meter golden tests wait for
+   `--record` captures attached to bug reports. Decoding with real meters is covered only by
+   the upstream SCM sample and the parity tests against the rtlamr binary. Add a USB reset
+   only if a field report shows it is needed. Still testable here on request: unplugging the
+   dongle while running (needs the user's hands).
 2. First release, when the user decides: version bump PR, then a GitHub release (see
    *Versioning and Releases*). GHCR packages may need to be set to public once.
