@@ -1,6 +1,6 @@
 ---
 name: RTLAMR2HA
-version: "2026.12.19"
+version: "2026.12.20"
 slug: rtlamr2ha
 description: Read water, gas and electric meters with an RTL-SDR dongle, straight into Home Assistant
 url: https://github.com/allangood/rtlamr2ha
