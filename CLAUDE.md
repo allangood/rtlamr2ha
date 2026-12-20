@@ -180,7 +180,13 @@ kill `rtl_tcp`. In-process you cannot kill a blocked C call, so **design recover
   `scripts/dev env RTLSDR_HARDWARE=1 go test -v -run TestHardware ./internal/sdr/usb/`.
   At startup the CLI lists the dongles and waits **indefinitely** for `device_id` to appear,
   logging an error every 30 s. Dropped samples (the decoder falling behind a slow CPU) are
-  logged as a warning at most every 30 s. No USB reset (`libusb_reset_device`) between
+  logged as a warning at most every 30 s. Each round logs `receiving samples` (Info) on the
+  first chunk, and the pipeline logs `receiver alive` (Info) every `Heartbeat` (5 min) while
+  the receiver is open, with samples, decoded packets, configured meters heard and other
+  meters. A silent log otherwise looked like a stuck receiver (first field report). The
+  `[R82XX] PLL not locked!` that librtlsdr prints once per open is harmless: it comes from
+  the filter calibration at 56 MHz in `r82xx_init`. A failed tune would print it a second
+  time. No USB reset (`libusb_reset_device`) between
   restarts: the sibling's reset is the same call (pyusb `device.reset()`), and its #441 shows
   it does not clear the stall that needs a replug. Add it only if hardware shows it helps.
 - cgo layout rule: the file with `//export` (`callback_cgo.go`) may only *declare* C
@@ -573,6 +579,12 @@ Every increment is its own PR, merged when CI is green.
   `ghcr.io/allangood/{amd64,aarch64}-rtlamr2ha:2026.12.20` and the multi-arch
   `rtlamr2ha:2026.12.20` / `:latest`. The GHCR packages are public (anonymous pulls work), so
   nothing needed changing by hand.
+
+- #14: field report from the user's test HA: a silent log after `[R82XX] PLL not locked!`.
+  The receiver was fine, but nothing said so. Added the `receiving samples` line, the
+  `receiver alive` heartbeat and a DOCS.md troubleshooting entry for the PLL line.
+  CI also caught a race in `usb.Source`: when the read failed, `select` could pick the error
+  over chunks already queued and drop real samples. Those chunks are now handed on first.
 
 **Next (needs the user or hardware):**
 1. **Real meter captures come from users.** The dev machine has a dongle but **no compatible

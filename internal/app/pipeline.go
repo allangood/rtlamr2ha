@@ -59,6 +59,12 @@ type Pipeline struct {
 	// forever. nil = DefaultBackoff, empty = return the first failure.
 	Backoff []time.Duration
 
+	// Heartbeat is how often a "receiver alive" line reports what the
+	// receiver got while it was open: samples, decoded packets, configured
+	// meters heard and other meters. It tells "nothing in range" from "wrong
+	// meter ID" from "working". 0 = DefaultHeartbeat, negative = off.
+	Heartbeat time.Duration
+
 	// StopTimeout bounds how long the source may take to stop when told to.
 	// 0 = DefaultStopTimeout.
 	StopTimeout time.Duration
@@ -67,6 +73,20 @@ type Pipeline struct {
 	Now    func() time.Time      // nil: time.Now
 	lastCk map[MeterKey][]byte   // Unique state
 	wanted map[MeterKey]struct{} // Meters as a set
+	beat   beat                  // Heartbeat counters
+}
+
+// beat counts what the receiver got since the last heartbeat.
+type beat struct {
+	since   time.Time
+	samples int64
+	packets int
+	heard   map[MeterKey]struct{} // configured meters (every meter in listen mode)
+	others  map[MeterKey]struct{} // meters not configured
+}
+
+func (b *beat) reset(now time.Time) {
+	*b = beat{since: now, heard: map[MeterKey]struct{}{}, others: map[MeterKey]struct{}{}}
 }
 
 // blockQueue is the number of sample blocks buffered between the source and
@@ -86,6 +106,9 @@ var DefaultBackoff = []time.Duration{2 * time.Second, 5 * time.Second, 10 * time
 // DefaultMaxListen is MaxListen's default: rtlamr2mqtt users got the same
 // bound from rtlamr's -duration=300s.
 const DefaultMaxListen = 5 * time.Minute
+
+// DefaultHeartbeat is Heartbeat's default.
+const DefaultHeartbeat = 5 * time.Minute
 
 // DefaultStopTimeout bounds how long a receiver may take to stop.
 const DefaultStopTimeout = 10 * time.Second
@@ -226,7 +249,10 @@ loop:
 			res.done = true
 			break loop
 		case block := <-blocks:
-			if decodeBlock(block) {
+			p.beat.samples += int64(len(block) / 2) // one I and one Q byte per sample
+			allSeen := decodeBlock(block)
+			p.heartbeat()
+			if allSeen {
 				break loop // sleep cycle
 			}
 		case <-maxListen:
@@ -306,6 +332,10 @@ func (p *Pipeline) init() {
 	if p.StopTimeout == 0 {
 		p.StopTimeout = DefaultStopTimeout
 	}
+	if p.Heartbeat == 0 {
+		p.Heartbeat = DefaultHeartbeat
+	}
+	p.beat.reset(time.Now())
 	p.lastCk = map[MeterKey][]byte{}
 	p.wanted = map[MeterKey]struct{}{}
 	for _, m := range p.Meters {
@@ -326,11 +356,14 @@ func (p *Pipeline) handle(msg decode.Message, out chan meter.Reading) (MeterKey,
 		return MeterKey{}, false
 	}
 	key := MeterKey{r.Protocol, r.MeterID}
+	p.beat.packets++
 	if len(p.wanted) > 0 {
 		if _, ok := p.wanted[key]; !ok {
+			p.beat.others[key] = struct{}{}
 			return key, false
 		}
 	}
+	p.beat.heard[key] = struct{}{}
 	if p.Unique {
 		if prev, ok := p.lastCk[key]; ok && bytes.Equal(prev, r.Checksum) {
 			return key, true
@@ -342,6 +375,29 @@ func (p *Pipeline) handle(msg decode.Message, out chan meter.Reading) (MeterKey,
 		slog.Uint64("consumption", r.Consumption))
 	p.emit(r, out)
 	return key, true
+}
+
+// heartbeat logs and resets the counters once Heartbeat has passed. It runs
+// on received blocks, so it only speaks while the receiver is open.
+func (p *Pipeline) heartbeat() {
+	if p.Heartbeat < 0 {
+		return
+	}
+	now := time.Now()
+	in := now.Sub(p.beat.since)
+	if in < p.Heartbeat {
+		return
+	}
+	attrs := []any{
+		slog.Duration("in", in.Round(time.Second)), slog.Int64("samples", p.beat.samples),
+		slog.Int("packets", p.beat.packets), slog.Int("meters_heard", len(p.beat.heard)),
+	}
+	if len(p.wanted) > 0 {
+		attrs = append(attrs, slog.Int("meters_configured", len(p.wanted)),
+			slog.Int("other_meters", len(p.beat.others)))
+	}
+	p.Logger.Info("receiver alive", attrs...)
+	p.beat.reset(now)
 }
 
 // emit sends r, dropping the oldest queued reading if out is full.

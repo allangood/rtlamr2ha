@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- The log shows `receiving samples` once the dongle streams, so a working receiver with no
+  meter in range is no longer a silent log.
+- A `receiver alive` line every 5 minutes reports samples, decoded packets, configured meters
+  heard and other meters in range: it tells "nothing in range" from "wrong meter ID".
+- Troubleshooting: the `[R82XX] PLL not locked!` line at startup is harmless.
+
 ## 2026.12.20
 
 First release of rtlamr2ha, the single-program successor of rtlamr2mqtt.

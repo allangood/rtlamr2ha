@@ -184,16 +184,20 @@ func TestNoSamplesIsAnError(t *testing.T) {
 
 func TestDeviceGoneIsAnError(t *testing.T) {
 	// read_async returns on its own: the dongle was unplugged or failed.
+	// The samples queued before the failure are real and still delivered,
+	// even when the error and the chunks are ready at the same moment.
 	dev := newFake(func(cb func([]byte), _ <-chan struct{}) error {
-		cb(make([]byte, 8))
+		for range 5 {
+			cb(make([]byte, 8))
+		}
 		return errors.New("libusb error -4")
 	})
 	res := run(t, source(dev), tuning, 8, 0)
 	if res.err == nil || !strings.Contains(res.err.Error(), "-4") {
 		t.Fatalf("Run = %v, want the read error", res.err)
 	}
-	if len(res.blocks) != 1 {
-		t.Errorf("%d blocks before the failure, want 1", len(res.blocks))
+	if len(res.blocks) != 5 {
+		t.Errorf("%d blocks before the failure, want 5", len(res.blocks))
 	}
 	if !dev.closed {
 		t.Error("device not closed")
@@ -348,5 +352,26 @@ func TestSteadySamplesKeepWatchdogQuiet(t *testing.T) {
 	res := run(t, source(dev), tuning, 8, 12) // ~600 ms of blocks, then cancel
 	if res.err != nil {
 		t.Fatalf("Run = %v, want nil", res.err)
+	}
+}
+
+func TestFirstSamplesAreLogged(t *testing.T) {
+	// Without this line a working receiver with no meter in range is a
+	// silent log, indistinguishable from a stuck one.
+	dev := newFake(chunks(make([]byte, 64), 16))
+	src := source(dev)
+	var logs syncBuffer
+	src.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	if res := run(t, src, tuning, 16, 4); res.err != nil {
+		t.Fatalf("Run = %v", res.err)
+	}
+	got := logs.String()
+	if n := strings.Count(got, `msg="receiving samples"`); n != 1 {
+		t.Fatalf("%d \"receiving samples\" lines, want 1; log:\n%s", n, got)
+	}
+	for _, want := range []string{"center_freq=912600155", "sample_rate=2359296", "gain=auto"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("log lacks %s:\n%s", want, got)
+		}
 	}
 }
