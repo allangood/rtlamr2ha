@@ -66,14 +66,21 @@ func TestHardware(t *testing.T) {
 	errCh := make(chan error, 1)
 	go func() { errCh <- src.Run(ctx, tuning, blockSize, out) }()
 
-	const measure = 2 * time.Second
-	deadline := time.After(measure)
+	// The clock starts at the first block: opening and tuning the device (the
+	// R820T takes a few hundred ms) is not part of the streaming rate.
+	const measure = 3 * time.Second
+	var deadline <-chan time.Time
 	var got int
-	start := time.Now()
+	var start time.Time
 loop:
 	for {
 		select {
 		case b := <-out:
+			if deadline == nil {
+				start, deadline = time.Now(), time.After(measure)
+				t.Logf("first block after open+tune")
+				continue
+			}
 			got += len(b)
 		case err := <-errCh:
 			t.Fatalf("Run stopped early: %v", err)
