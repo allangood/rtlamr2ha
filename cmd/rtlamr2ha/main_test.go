@@ -95,7 +95,10 @@ meters:
 		t.Errorf("attributes = %s", attrs.Payload)
 	}
 
-	// The replay ended: the publisher went offline cleanly.
+	// The replay ended: the publisher went offline cleanly. The test broker
+	// records through an inline subscription, which delivers asynchronously,
+	// so wait for "offline" before checking that nothing came after it.
+	b.WaitFor(0, 1, func(m mqtttest.Message) bool { return m.Topic == "rtlamr/status" && m.Payload == "offline" })
 	all := b.All()
 	if last := all[len(all)-1]; last.Topic != "rtlamr/status" || last.Payload != "offline" {
 		t.Errorf("last message = %+v, want offline status", last)
