@@ -72,8 +72,17 @@ attributes, and **Last Seen**. A reading that has not changed is not sent again.
   replug it, then restart the add-on.
 - **"device busy"**: another add-on or program is using the dongle, for example rtlamr2mqtt
   or rtl_tcp.
-- **Nothing is received**: try `listen_mode`. If no meter shows up at all, check the antenna
-  and its placement. A few metres closer to the meters can make the difference.
+- **`[R82XX] PLL not locked!`** once at startup is normal. librtlsdr prints it while it
+  calibrates the tuner, before tuning to the meter frequency. The next line,
+  `receiving samples`, confirms that the dongle is streaming.
+- **Nothing is received**: every 5 minutes the log has a `receiver alive` line. Read it like
+  this:
+  - `packets=0`: nothing decodable reaches the antenna. Check the antenna and its placement
+    (a few metres closer to the meters can make the difference), and that your meter is an
+    ERT (SCM, SCM+, IDM, NetIDM) or R900 type.
+  - `other_meters` above 0 and `meters_heard=0`: reception works, but the configured ID or
+    protocol does not match your meter. Use `listen_mode` to find the right one.
+  - `meters_heard` equal to `meters_configured`: everything is working.
 - The add-on restarts the receiver when it stops delivering data, and keeps retrying every
   30 seconds for as long as it fails. It does not exit, so it recovers by itself when the
   dongle is plugged back in. If it keeps logging `restarting receiver`, unplug and replug the

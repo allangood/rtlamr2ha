@@ -350,3 +350,24 @@ func TestSteadySamplesKeepWatchdogQuiet(t *testing.T) {
 		t.Fatalf("Run = %v, want nil", res.err)
 	}
 }
+
+func TestFirstSamplesAreLogged(t *testing.T) {
+	// Without this line a working receiver with no meter in range is a
+	// silent log, indistinguishable from a stuck one.
+	dev := newFake(chunks(make([]byte, 64), 16))
+	src := source(dev)
+	var logs syncBuffer
+	src.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	if res := run(t, src, tuning, 16, 4); res.err != nil {
+		t.Fatalf("Run = %v", res.err)
+	}
+	got := logs.String()
+	if n := strings.Count(got, `msg="receiving samples"`); n != 1 {
+		t.Fatalf("%d \"receiving samples\" lines, want 1; log:\n%s", n, got)
+	}
+	for _, want := range []string{"center_freq=912600155", "sample_rate=2359296", "gain=auto"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("log lacks %s:\n%s", want, got)
+		}
+	}
+}

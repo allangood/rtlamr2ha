@@ -149,6 +149,7 @@ func (s *Source) Run(ctx context.Context, tuning sdr.Tuning, blockSize int, out 
 	timer := time.NewTimer(noSamples)
 	defer timer.Stop()
 	block := make([]byte, 0, blockSize)
+	first := true
 	for {
 		select {
 		case <-ctx.Done():
@@ -163,6 +164,13 @@ func (s *Source) Run(ctx context.Context, tuning sdr.Tuning, blockSize int, out 
 			return fmt.Errorf("RTL-SDR read failed (dongle unplugged?): %w", err)
 		case c := <-chunks:
 			timer.Reset(noSamples)
+			if first {
+				// Proof that the dongle streams: without it, a working
+				// receiver with no meter in range leaves a silent log.
+				first = false
+				log.Info("receiving samples", slog.Uint64("center_freq", uint64(tuning.CenterFreq)),
+					slog.Uint64("sample_rate", uint64(tuning.SampleRate)), slog.String("gain", gainText(tuning)))
+			}
 			reportDrops()
 			for len(c) > 0 {
 				n := min(blockSize-len(block), len(c))
@@ -221,4 +229,12 @@ type DeviceInfo struct {
 	Manufacturer string
 	Product      string
 	Serial       string
+}
+
+// gainText renders the gain for the log: "auto" or dB.
+func gainText(t sdr.Tuning) string {
+	if t.AutoGain {
+		return "auto"
+	}
+	return fmt.Sprintf("%.1fdB", float64(t.Gain)/10)
 }
