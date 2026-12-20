@@ -160,11 +160,12 @@ kill `rtl_tcp`. In-process you cannot kill a blocked C call, so **design recover
   fatal at once. A clean crash beats a silent hang.
 - **Implemented (#7, validated on hardware 2026-12-20 with an R820T dongle):**
   `internal/sdr/usb`. The librtlsdr calls sit behind a small `device` interface
-  (`rtlsdr_cgo.go`). The Go logic (`usb.go`) is tested with a fake device: tuning order,
-  block assembly from uneven USB transfers, the 5 s no-samples error, a vanished device, and `cancel_async` not returning (→ `ErrWedged`, device left
-  open). The C callback only copies and does a non-blocking send (drops are counted), because
-  blocking it would block `cancel_async`. Without hardware, CI checks that the real librtlsdr
-  finds no device and that the C trampoline → `//export` → `cgo.Handle` path works.
+  (`rtlsdr_cgo.go`). The Go logic (`usb.go`) is tested with a fake device: tuning order, block
+  assembly from uneven USB transfers, the 5 s no-samples error, a vanished device, and
+  `cancel_async` not returning (→ `ErrWedged`, device left open). The C callback only copies
+  and does a non-blocking send (drops are counted), because blocking it would block
+  `cancel_async`. Without hardware, CI checks that the real librtlsdr finds no device and that
+  the C trampoline → `//export` → `cgo.Handle` path works.
   **With a dongle**, run the hardware test:
   `scripts/dev env RTLSDR_HARDWARE=1 go test -v -run TestHardware ./internal/sdr/usb/`.
   At startup the CLI lists the dongles and waits up to 30 s for `device_id` to appear. Not done
