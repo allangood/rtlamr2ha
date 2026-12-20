@@ -158,9 +158,9 @@ kill `rtl_tcp`. In-process you cannot kill a blocked C call, so **design recover
   Supervisor/Docker restarts the container. A round that heard a meter resets the count. A
   source that does not return within `StopTimeout` (10 s) of being cancelled is **wedged**:
   fatal at once. A clean crash beats a silent hang.
-- **Implemented (#7, not yet run on hardware):** `internal/sdr/usb`. The librtlsdr calls sit
-  behind a small `device` interface (`rtlsdr_cgo.go`). The Go logic (`usb.go`) is tested with a
-  fake device: tuning order, block assembly from uneven USB transfers, the 5 s no-samples
+- **Implemented (#7, validated on hardware 2026-12-20 with an R820T dongle):**
+  `internal/sdr/usb`. The librtlsdr calls sit behind a small `device` interface
+  (`rtlsdr_cgo.go`). The Go logic (`usb.go`) is tested with a fake device: tuning order, block assembly from uneven USB transfers, the 5 s no-samples
   error, a vanished device, and `cancel_async` not returning (→ `ErrWedged`, device left
   open). The C callback only copies and does a non-blocking send (drops are counted), because
   blocking it would block `cancel_async`. Without hardware, CI checks that the real librtlsdr
@@ -509,14 +509,18 @@ Every increment is its own PR, merged when CI is green.
 
 - #6: `--record` (raw capture + metadata) for bug reports and golden tests.
 - #7: `internal/sdr/usb`: the dongle source. Tested with a fake device plus the real librtlsdr
-  without a dongle. **Not yet run against hardware** (`TestHardware`, see above).
+  without a dongle.
 
 - #8: release image (cross-compiled, static libusb/librtlsdr), Home Assistant add-on
   (`addon/`, `repository.yaml`), user README, CI image smoke tests on amd64 + arm64, and an
   inert release workflow.
+- #9: first hardware run (RTL2838 + R820T): `TestHardware` passes (2.40 MS/s for 2.36
+  requested, no drops, clean cancel); its rate is now timed from the first block, because
+  opening and tuning take a few hundred ms. Listen mode and `--record` work on the dongle.
+  No meter was in range: upstream rtlamr via rtl_tcp heard none either in the same 90 s.
 
 **Next (needs the user or hardware):**
-1. On hardware: `TestHardware`, then a real end-to-end run (`--record` a capture of real
-   meters for `testdata/`). Add a USB reset only if needed.
+1. Real meters: a listen-mode run where meters are in range, then `--record` a capture of
+   them for `testdata/` golden tests. Add a USB reset only if hardware shows it is needed.
 2. First release, when the user decides: version bump PR, then a GitHub release (see
    *Versioning and Releases*). GHCR packages may need to be set to public once.
