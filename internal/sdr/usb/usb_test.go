@@ -272,6 +272,67 @@ func TestCallbackNeverBlocks(t *testing.T) {
 	}
 }
 
+func TestFallingBehindIsLogged(t *testing.T) {
+	// A slow consumer (decoder on a weak CPU) makes the callback drop data;
+	// that must show in the log, not only in a counter (rtlamr2mqtt #415).
+	dev := newFake(func(cb func([]byte), cancel <-chan struct{}) error {
+		for {
+			select {
+			case <-cancel:
+				return nil
+			default:
+				cb(make([]byte, 64))
+			}
+		}
+	})
+	src := source(dev)
+	var logs syncBuffer
+	src.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	src.DropReport = time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	out := make(chan []byte)
+	errCh := make(chan error, 1)
+	go func() { errCh <- src.Run(ctx, tuning, 64, out) }()
+	deadline := time.After(3 * time.Second)
+	for !strings.Contains(logs.String(), "decoder cannot keep up") {
+		select {
+		case <-out:
+			time.Sleep(2 * time.Millisecond) // slow consumer
+		case <-deadline:
+			t.Fatalf("no drop warning; dropped %d bytes; log:\n%s", src.Dropped(), logs.String())
+		}
+	}
+	cancel()
+	for {
+		select {
+		case <-out: // let a blocked send finish
+		case err := <-errCh:
+			if err != nil {
+				t.Fatalf("Run = %v", err)
+			}
+			return
+		}
+	}
+}
+
+// syncBuffer is a bytes.Buffer safe for a logger and a reader.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
 func TestSteadySamplesKeepWatchdogQuiet(t *testing.T) {
 	// Data every 50 ms for well over NoSampleTimeout (200 ms): no error.
 	dev := newFake(func(cb func([]byte), cancel <-chan struct{}) error {

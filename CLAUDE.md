@@ -42,6 +42,12 @@ The old implementation is at `../rtlamr2mqtt` (Python, see its `CLAUDE.md`). Rea
 - `rtlamr2mqtt-addon/config.yaml`: add-on options schema
 - `docs/ideas/2026-11-05-go-single-binary.md`: original design notes for this project
 
+**rtlamr2mqtt is our sibling project, and its issue tracker is a list of failure modes to avoid**
+(decided with the user). Before designing or changing a behavior, check the sibling's open
+and recent issues for that area (`gh issue list -R allangood/rtlamr2mqtt --state all`) and make
+sure rtlamr2ha does not repeat them. The issues already checked, and how rtlamr2ha handles
+them, are in *Sibling issues* below. Add a row when a new one is checked.
+
 Upstream sources to vendor or study:
 - rtlamr: https://github.com/bemasher/rtlamr. Vendor **v0.9.7**. It has decoder fixes (IDM
   copy bug, SCM+ struct tag) and float32 DSP that the v0.9.5 shipped by rtlamr2mqtt lacks.
@@ -153,11 +159,15 @@ kill `rtl_tcp`. In-process you cannot kill a blocked C call, so **design recover
     reception. Meters that aren't configured don't count. Or
   - the source returns an error.
 
-  Failed rounds (watchdog or error) are restarted after `[2, 5, 10, 20, 30]` s. One more
-  failure and `Run` returns an error, so the process **exits non-zero** and
-  Supervisor/Docker restarts the container. A round that heard a meter resets the count. A
-  source that does not return within `StopTimeout` (10 s) of being cancelled is **wedged**:
-  fatal at once. A clean crash beats a silent hang.
+  Failed rounds (watchdog or error) are restarted after `[2, 5, 10, 20, 30]` s, then every
+  30 s **forever** (logged as errors once the schedule is used up). A round that heard a meter
+  starts the schedule again. **Never exit for a failure that can heal** (decided with the
+  user): the HA Supervisor watchdog makes 10 restarts per 30 minutes and then leaves the
+  add-on stopped for good, with no notification (home-assistant/supervisor#7190, sibling
+  #441/#482). Retrying in-process recovers by itself once the dongle is replugged or the
+  broker is back. The only fatal case is a source that does not return within `StopTimeout`
+  (10 s) of being cancelled: it is **wedged** in a C call that cannot be interrupted, and only
+  a new process helps.
 - **Implemented (#7, validated on hardware 2026-12-20 with an R820T dongle):**
   `internal/sdr/usb`. The librtlsdr calls sit behind a small `device` interface
   (`rtlsdr_cgo.go`). The Go logic (`usb.go`) is tested with a fake device: tuning order, block
@@ -168,9 +178,11 @@ kill `rtl_tcp`. In-process you cannot kill a blocked C call, so **design recover
   the C trampoline → `//export` → `cgo.Handle` path works.
   **With a dongle**, run the hardware test:
   `scripts/dev env RTLSDR_HARDWARE=1 go test -v -run TestHardware ./internal/sdr/usb/`.
-  At startup the CLI lists the dongles and waits up to 30 s for `device_id` to appear. Not done
-  yet: USB reset (`libusb_reset_device`) between restarts. Add it only after it is seen to be
-  needed on hardware.
+  At startup the CLI lists the dongles and waits **indefinitely** for `device_id` to appear,
+  logging an error every 30 s. Dropped samples (the decoder falling behind a slow CPU) are
+  logged as a warning at most every 30 s. No USB reset (`libusb_reset_device`) between
+  restarts: the sibling's reset is the same call (pyusb `device.reset()`), and its #441 shows
+  it does not clear the stall that needs a replug. Add it only if hardware shows it helps.
 - cgo layout rule: the file with `//export` (`callback_cgo.go`) may only *declare* C
   functions, so the trampoline is defined in `rtlsdr_cgo.go`. Never add a `.c` file: it breaks
   `CGO_ENABLED=0` builds.
@@ -185,8 +197,12 @@ kill `rtl_tcp`. In-process you cannot kill a blocked C call, so **design recover
 
 ### Sleep cycle (`general.sleep_for`)
 
-When `sleep_for > 0`: once every configured meter has reported, close the SDR device, wait
-`sleep_for` seconds (cancellable by context), then reopen and tune. This replaces the old
+When `sleep_for > 0`: once every configured meter has reported, **or after `MaxListen` (5
+minutes)**, close the SDR device, wait `sleep_for` seconds (cancellable by context), then reopen
+and tune. The cap is fixed (decided with the user, not a setting): without it one meter that
+rarely transmits, or is out of range, keeps the receiver open forever (sibling #445, #252,
+whose workaround was rtlamr's `-duration=300s` in the dropped `custom_parameters`). A round
+that hits the cap logs the meters not heard. This replaces the old
 "kill both processes, restart, tickle" sequence. Listen mode forces `sleep_for = 0`.
 Implemented as pipeline rounds (see above). Each round starts with a fresh unique filter
 (rtlamr2mqtt restarted rtlamr, which cleared it) and a fresh decoder (`Decoder.Reset`).
@@ -286,7 +302,10 @@ YAML files load unchanged. Rules:
 - Config lookup order: `--config` flag, then `/data/options.json` (add-on), then `/etc/rtlamr2ha.yaml`.
   Also accept `/etc/rtlamr2mqtt.yaml` as a fallback to ease migration.
 - If `mqtt.host` is unset and `SUPERVISOR_TOKEN` is present, get the broker from
-  `GET http://supervisor/services/mqtt` (host, port, username, password, ssl).
+  `GET http://supervisor/services/mqtt` (host, port, username, password, ssl). `Load` only
+  marks `MQTT.FromSupervisor`; `MQTT.Discover` asks after the logger exists, **retries
+  forever** (2, 5, 10, then every 30 s) and logs the Supervisor's reason on each failure. At
+  boot the Supervisor or the Mosquitto add-on may come up after us (sibling #482).
 - Meter IDs are **strings** internally, even though the config holds them as ints.
 - Validate at startup and fail fast with a clear message: no meters and no listen mode,
   unknown protocol, negative watchdog, TLS files that do not exist.
@@ -309,9 +328,33 @@ YAML files load unchanged. Rules:
   numeric strings; they are normalized (no leading zeros) and must fit in 32 bits. **Each ID may
   appear once**, even under different protocols: MQTT topics and HA `unique_id`s are keyed by
   ID alone (rtlamr2mqtt compatibility), so two meters with one ID would collide.
-- If the decoder cannot keep up with the sample rate, log a clear warning. That is the
-  signal for whether a symbol-length setting is ever needed (rtlamr suggests lower values for
-  weak CPUs). Do not add the setting preemptively.
+- If the decoder cannot keep up with the sample rate, log a clear warning (implemented: the
+  USB source logs dropped samples). That is the signal for whether a symbol-length setting is
+  ever needed (rtlamr suggests lower values for weak CPUs). Do not add the setting
+  preemptively. CPU on the dev machine: about 40% of one core for four protocols, the same as
+  rtl_tcp + rtlamr.
+- An old `device_id` of `"bus:device"` (e.g. `"003:007"`, from early rtlamr2mqtt) is a
+  warning, and the first dongle is used (sibling #414).
+
+## Sibling issues (rtlamr2mqtt)
+
+Checked on 2026-12-20. Open issues first, then closed ones that still apply to a redesign.
+
+| Sibling issue | What went wrong there | rtlamr2ha |
+|---|---|---|
+| #482 | Supervisor broker lookup failed silently; the add-on exited and stayed down | `MQTT.Discover` logs the reason and retries forever |
+| #481 | `lastseen` was the publish time, so readings queued during a broker outage looked fresh | `lastseen` is the decode time (`Reading.Time`); the `expire_after` refresh re-sends the stored payload, unchanged |
+| #445, #252 | Sleep only after *every* meter reported; one rare meter kept the receiver on | `MaxListen` caps a round at 5 minutes and logs the missing meters |
+| #441, #436 | USB stream stalls; the libusb reset does not clear it; the add-on ends up stopped | Never exits on receiver failure, retries every 30 s; waits for a missing dongle indefinitely |
+| supervisor#7190 | HA watchdog: 10 restarts per 30 min, then stopped for good | Only a wedged USB cancel exits |
+| #415, #409 | High CPU, or a decoder that cannot keep up, with no sign in the log | Same decoder cost as rtlamr (no regression); dropped samples are logged |
+| #414, #282 | `device_id` as `"bus:device"`, which also changes on re-enumeration | Index only; an old `bus:device` value is a warning |
+| #312 | Fixed MQTT client ID: two instances kicked each other off, and the LWT went "offline" | Random client ID per process |
+| #442 | `format` with too few `#`: readings past a rollover were wrong | Extra digits grow the integer part (tested); the decimals stay in place |
+| #426, #428 | A stray quote in the formatted reading | Typed formatting, golden tests |
+| #377 | Stale *retained* discovery from old versions | Nothing is retained (same as rtlamr2mqtt today) |
+| #382, #340 | A planned sleep was taken as a crash, doubling the cycle | Rounds are explicit: sleep and failure are different results (tested) |
+| #347 | Several dongles: choose by serial | Open (multi-dongle is out of scope for v1); the log lists each dongle's serial |
 
 ## Development Environment: everything runs in a container
 
@@ -521,6 +564,10 @@ Every increment is its own PR, merged when CI is green.
   No meter was in range: upstream rtlamr via rtl_tcp heard none either in the same 90 s.
   Watchdog restarts on the dongle: six rounds of open → stream → close with the 2/5/10/20/30 s
   backoff, then a clean give-up (no hang, no wedged cancel).
+- #10: docs: no compatible meter near the dev machine.
+- #11: lessons from the sibling's issues (see *Sibling issues*): never exit on failures that
+  can heal (receiver, missing dongle, Supervisor broker lookup), `MaxListen` for the sleep
+  cycle, a dropped-samples warning, old `bus:device` `device_id` tolerated.
 
 **Next (needs the user or hardware):**
 1. **Real meter captures come from users.** The dev machine has a dongle but **no compatible

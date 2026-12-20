@@ -40,7 +40,7 @@ const symbolLength = 72
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr, env{USBWait: defaultUSBWait})
+	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr, env{})
 	stop()
 	os.Exit(code)
 }
@@ -87,12 +87,15 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 
 // env is what run depends on outside its arguments; tests replace it.
 type env struct {
-	Config  config.Deps
-	USBWait time.Duration // how long to wait for a dongle to appear at startup
-}
+	Config config.Deps
 
-// defaultUSBWait covers a dongle that enumerates a little after boot.
-const defaultUSBWait = 30 * time.Second
+	// Waiting for the dongle: ListDevices (nil: usb.ListDevices) is polled
+	// every USBPoll (0: 2 s), and an error is logged every USBRemind (0: 30 s)
+	// while it is missing.
+	ListDevices func() ([]usb.DeviceInfo, error)
+	USBPoll     time.Duration
+	USBRemind   time.Duration
+}
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer, e env) int {
 	opts, err := parseFlags(args, stderr)
@@ -125,6 +128,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, e env) in
 		logger.Warn(w)
 	}
 	logger.Info("configuration loaded", slog.String("file", path), slog.Any("config", cfg))
+	if !cfg.General.ListenMode {
+		if err := cfg.MQTT.Discover(ctx, e.Config, logger); err != nil {
+			return 0 // only ends when interrupted
+		}
+	}
 
 	if err := serve(ctx, cfg, opts, logger, e); err != nil {
 		if errors.Is(err, context.Canceled) && ctx.Err() != nil {
@@ -165,7 +173,7 @@ func serve(ctx context.Context, cfg *config.Config, opts options, logger *slog.L
 	if opts.replay != "" {
 		src = &sdr.FileSource{Path: opts.replay, PadBytes: dec.FlushBytes()}
 	} else {
-		if err := waitForDongle(ctx, cfg.General.DeviceID, e.USBWait, logger); err != nil {
+		if err := waitForDongle(ctx, cfg.General.DeviceID, e, logger); err != nil {
 			return err
 		}
 		src = &usb.Source{DeviceIndex: cfg.General.DeviceID, Logger: logger}
@@ -263,13 +271,26 @@ func logLevel(v string) slog.Level {
 	return slog.LevelInfo
 }
 
-// waitForDongle logs the dongles present and waits up to wait for the
-// configured one to appear.
-func waitForDongle(ctx context.Context, index int, wait time.Duration, logger *slog.Logger) error {
-	deadline := time.Now().Add(wait)
-	logged := false
+// waitForDongle logs the dongles present and waits for device_id to
+// appear. It waits for as long as it takes, logging an error every
+// e.USBRemind: exiting would leave the add-on stopped for good once the
+// Home Assistant watchdog runs out of restarts (rtlamr2mqtt #441), while
+// waiting recovers as soon as the dongle is plugged in.
+func waitForDongle(ctx context.Context, index int, e env, logger *slog.Logger) error {
+	list, poll, remind := e.ListDevices, e.USBPoll, e.USBRemind
+	if list == nil {
+		list = usb.ListDevices
+	}
+	if poll == 0 {
+		poll = 2 * time.Second
+	}
+	if remind == 0 {
+		remind = 30 * time.Second
+	}
+	start := time.Now()
+	var nextLog time.Time
 	for {
-		devices, err := usb.ListDevices()
+		devices, err := list()
 		if err != nil {
 			return err // no USB support in this build
 		}
@@ -281,21 +302,24 @@ func waitForDongle(ctx context.Context, index int, wait time.Duration, logger *s
 			}
 			return nil
 		}
-		if !time.Now().Before(deadline) {
-			if len(devices) == 0 {
-				return usb.ErrNoDevice
+		if now := time.Now(); !now.Before(nextLog) {
+			reason := usb.ErrNoDevice.Error()
+			if len(devices) > 0 {
+				reason = fmt.Sprintf("device_id %d not found: %d dongle(s) present (device_id counts from 0)",
+					index, len(devices))
 			}
-			return fmt.Errorf("RTL-SDR device_id %d not found: %d dongle(s) present (device_id counts from 0)",
-				index, len(devices))
-		}
-		if !logged {
-			logger.Warn("waiting for the RTL-SDR dongle", slog.Int("device_id", index), slog.Duration("up_to", wait))
-			logged = true
+			level := slog.LevelWarn
+			if !nextLog.IsZero() {
+				level = slog.LevelError
+			}
+			logger.Log(ctx, level, "waiting for the RTL-SDR dongle", slog.String("reason", reason),
+				slog.Duration("waited", now.Sub(start).Round(time.Second)))
+			nextLog = now.Add(remind)
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(2 * time.Second):
+		case <-time.After(poll):
 		}
 	}
 }

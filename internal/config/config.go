@@ -67,12 +67,18 @@ type MQTT struct {
 	HAStatusTopic        string
 	BaseTopic            string
 	DiscoveryInterval    time.Duration // 0 = no periodic re-discovery
+
+	// FromSupervisor: no host is configured, so the broker comes from the
+	// Home Assistant Supervisor. Load does not ask (the Supervisor or the
+	// Mosquitto add-on may not be up yet at boot); Discover does.
+	FromSupervisor bool
 }
 
 // LogValue keeps the password out of logs.
 func (m MQTT) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("host", m.Host),
+		slog.Bool("from_supervisor", m.FromSupervisor),
 		slog.Int("port", m.Port),
 		slog.String("user", m.User),
 		slog.Bool("password_set", m.Password != ""),
@@ -109,11 +115,19 @@ type Meter struct {
 	Model             string
 }
 
-// Deps are the environment Load depends on; zero values use the real ones.
+// Deps are the environment Load and Discover depend on; zero values use the
+// real ones.
 type Deps struct {
 	Getenv     func(string) string
 	Supervisor func(context.Context) (supervisor.MQTTService, error)
+	// SupervisorRetry is the wait between failed broker lookups.
+	// nil = DefaultSupervisorRetry; the last step repeats.
+	SupervisorRetry []time.Duration
 }
+
+// DefaultSupervisorRetry is the wait between failed Supervisor broker
+// lookups: Discover keeps asking every 30 s for as long as it takes.
+var DefaultSupervisorRetry = []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second, 30 * time.Second}
 
 // Find returns the first readable file among paths.
 func Find(paths []string) (string, error) {
@@ -128,7 +142,7 @@ func Find(paths []string) (string, error) {
 
 // Load reads, defaults and validates the config file at path (.json, .yaml
 // or .yml). Every problem found is reported in the returned error.
-func Load(ctx context.Context, path string, deps Deps) (*Config, error) {
+func Load(_ context.Context, path string, deps Deps) (*Config, error) {
 	raw, err := readFile(path)
 	if err != nil {
 		return nil, err
@@ -142,7 +156,7 @@ func Load(ctx context.Context, path string, deps Deps) (*Config, error) {
 
 	// Listen mode only logs, so it needs no broker.
 	if !p.failed() && !cfg.General.ListenMode {
-		p.resolveBroker(ctx, &cfg.MQTT, deps)
+		p.resolveBroker(&cfg.MQTT, deps)
 	}
 	if p.failed() {
 		return nil, fmt.Errorf("invalid configuration %s:\n  - %s", path, strings.Join(p.errs, "\n  - "))
@@ -241,10 +255,16 @@ func (p *parser) general(m map[string]any) General {
 	g := General{
 		SleepFor:        p.seconds(m, "general.", "sleep_for", 0),
 		WatchdogTimeout: p.seconds(m, "general.", "watchdog_timeout", 0),
-		DeviceID:        p.int(m, "general.", "device_id", 0),
+		DeviceID:        p.deviceID(m),
 		ListenMode:      p.bool(m, "general.", "listen_mode", false),
 	}
-	if g.DeviceID < 0 {
+	// Old rtlamr2mqtt releases took "bus:device" (e.g. "003:007"), which also
+	// changed whenever the dongle was re-enumerated (rtlamr2mqtt #414, #282).
+	if v, ok := m["device_id"].(string); ok && strings.Contains(v, ":") {
+		p.warnf("general.device_id: %q is an old bus:device value and is ignored; using the first "+
+			"dongle (set device_id to the dongle index, counting from 0)", v)
+		g.DeviceID = 0
+	} else if g.DeviceID < 0 {
 		p.errorf("general.device_id: must be 0 or more (the dongle index), got %d", g.DeviceID)
 	}
 
@@ -307,27 +327,66 @@ func (p *parser) mqtt(m map[string]any) MQTT {
 	return c
 }
 
-// resolveBroker asks the Supervisor for the broker when none is configured.
-func (p *parser) resolveBroker(ctx context.Context, c *MQTT, deps Deps) {
+// resolveBroker checks that a broker is configured, or can come from the
+// Supervisor (see Discover).
+func (p *parser) resolveBroker(c *MQTT, deps Deps) {
 	if c.Host != "" {
 		return
 	}
-	token := deps.Getenv(supervisor.TokenEnv)
-	if token == "" {
+	if deps.Getenv(supervisor.TokenEnv) == "" {
 		p.errorf("mqtt.host: required (no Home Assistant Supervisor to ask for the broker)")
 		return
 	}
+	c.FromSupervisor = true
+}
+
+// Discover gets the broker from the Home Assistant Supervisor when
+// FromSupervisor is set. It retries until it succeeds or ctx ends, logging
+// why each attempt failed. It never gives up: at boot the Supervisor or the
+// Mosquitto add-on may come up after this add-on, and exiting instead would
+// leave the add-on stopped for good once the Supervisor's watchdog runs out
+// of restarts (rtlamr2mqtt #482, home-assistant/supervisor#7190).
+func (c *MQTT) Discover(ctx context.Context, deps Deps, logger *slog.Logger) error {
+	if !c.FromSupervisor || c.Host != "" {
+		return nil
+	}
+	if deps.Getenv == nil {
+		deps.Getenv = os.Getenv
+	}
 	lookup := deps.Supervisor
 	if lookup == nil {
-		lookup = (&supervisor.Client{Token: token}).MQTT
+		lookup = (&supervisor.Client{Token: deps.Getenv(supervisor.TokenEnv)}).MQTT
 	}
-	svc, err := lookup(ctx)
-	if err != nil {
-		p.errorf("mqtt.host: not set, and the broker could not be discovered: %v "+
-			"(is the Mosquitto add-on installed?)", err)
-		return
+	retry := deps.SupervisorRetry
+	if retry == nil {
+		retry = DefaultSupervisorRetry
 	}
-	c.Host, c.Port, c.User, c.Password, c.TLSEnabled = svc.Host, svc.Port, svc.Username, svc.Password, svc.SSL
+	for attempt := 1; ; attempt++ {
+		svc, err := lookup(ctx)
+		if err == nil {
+			c.Host, c.Port, c.User, c.Password, c.TLSEnabled = svc.Host, svc.Port, svc.Username, svc.Password, svc.SSL
+			logger.Info("MQTT broker from the Supervisor", slog.String("host", c.Host), slog.Int("port", c.Port),
+				slog.Bool("tls", c.TLSEnabled))
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		delay := retry[min(attempt, len(retry))-1]
+		level := slog.LevelWarn
+		if attempt > len(retry) {
+			level = slog.LevelError
+		}
+		logger.Log(ctx, level, "cannot get the MQTT broker from the Supervisor (is the Mosquitto add-on installed and started?)",
+			slog.String("error", err.Error()), slog.Int("attempt", attempt), slog.Duration("retry_in", delay))
+		t := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
 }
 
 func (p *parser) meters(v any) []Meter {
@@ -474,6 +533,15 @@ func (p *parser) int(m map[string]any, path, key string, def int) int {
 		return def
 	}
 	return int(n)
+}
+
+// deviceID is general.device_id, except for an old "bus:device" string
+// (handled by the caller).
+func (p *parser) deviceID(m map[string]any) int {
+	if v, ok := m["device_id"].(string); ok && strings.Contains(v, ":") {
+		return 0
+	}
+	return p.int(m, "general.", "device_id", 0)
 }
 
 func (p *parser) seconds(m map[string]any, path, key string, def int) time.Duration {

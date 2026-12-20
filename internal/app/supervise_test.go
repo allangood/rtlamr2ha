@@ -267,6 +267,29 @@ func TestSleepCycleWaitsForEveryMeter(t *testing.T) {
 	}
 }
 
+func TestSleepCycleStopsWaitingAfterMaxListen(t *testing.T) {
+	// A meter that rarely transmits (or is out of range) must not keep the
+	// receiver open forever (rtlamr2mqtt #445, #252).
+	f := flushBytes(t)
+	src := &scriptSource{steps: []step{transmit(f, meterA)}} // B never transmits
+	p := newSupervised(t, src, keyA, keyB)
+	p.SleepFor = 50 * time.Millisecond
+	p.MaxListen = 200 * time.Millisecond
+	c := runCollect(t, p)
+
+	got := c.waitReadings(t, 2) // round 1, then round 2 after the sleep
+	if want := "scm:111=10,scm:111=10"; strings.Join(got, ",") != want {
+		t.Fatalf("readings %v, want %s", got, want)
+	}
+	starts, ends := src.times()
+	if open := ends[0].Sub(starts[0]); open < 180*time.Millisecond {
+		t.Errorf("first round closed after %v, want about MaxListen (200ms)", open)
+	}
+	if gap := starts[1].Sub(ends[0]); gap < 40*time.Millisecond {
+		t.Errorf("receiver reopened %v after closing, want about sleep_for (50ms)", gap)
+	}
+}
+
 func TestCancelDuringSleep(t *testing.T) {
 	f := flushBytes(t)
 	src := &scriptSource{steps: []step{transmit(f, meterA)}}
@@ -364,19 +387,43 @@ func TestSourceErrorsAreRetriedWithBackoff(t *testing.T) {
 	}
 }
 
-func TestGivesUpAfterRepeatedFailures(t *testing.T) {
+func TestKeepsRetryingAtTheLastBackoff(t *testing.T) {
+	// Exiting would leave the add-on stopped for good once the Home
+	// Assistant watchdog runs out of restarts (rtlamr2mqtt #441, #482), so a
+	// failing receiver is retried forever, at the last backoff step.
 	boom := errors.New("usb exploded")
 	src := &scriptSource{steps: []step{fail(boom)}}
 	p := newSupervised(t, src, keyA)
 	c := runCollect(t, p)
 
-	err := c.result(t)
-	if !errors.Is(err, boom) {
+	want := len(p.Backoff) + 3
+	waitFor(t, "retries past the backoff schedule", func() bool { return src.runs() >= want })
+	select {
+	case err := <-c.done:
+		t.Fatalf("Run gave up: %v", err)
+	default:
+	}
+	starts, ends := src.times()
+	last := p.Backoff[len(p.Backoff)-1]
+	for i := len(p.Backoff); i < want-1; i++ {
+		if d := starts[i+1].Sub(ends[i]); d < last-2*time.Millisecond {
+			t.Errorf("retry %d after %v, want the last backoff step (%v)", i+1, d, last)
+		}
+	}
+}
+
+func TestNoBackoffReturnsTheError(t *testing.T) {
+	boom := errors.New("usb exploded")
+	src := &scriptSource{steps: []step{fail(boom)}}
+	p := newSupervised(t, src, keyA)
+	p.Backoff = []time.Duration{}
+	c := runCollect(t, p)
+
+	if err := c.result(t); !errors.Is(err, boom) {
 		t.Fatalf("Run = %v, want the source error", err)
 	}
-	// One attempt plus one retry per backoff step.
-	if n := src.runs(); n != len(p.Backoff)+1 {
-		t.Errorf("%d attempts, want %d", n, len(p.Backoff)+1)
+	if n := src.runs(); n != 1 {
+		t.Errorf("%d attempts, want 1", n)
 	}
 }
 
@@ -406,15 +453,17 @@ func TestHealthyRoundResetsFailures(t *testing.T) {
 	}
 }
 
-func TestWatchdogRestartsCountAsFailures(t *testing.T) {
+func TestWatchdogKeepsRestartingQuietReceiver(t *testing.T) {
 	src := &scriptSource{steps: []step{silence}}
 	p := newSupervised(t, src, keyA)
-	p.Watchdog = 50 * time.Millisecond
+	p.Watchdog = 20 * time.Millisecond
 	c := runCollect(t, p)
 
-	err := c.result(t)
-	if err == nil || !strings.Contains(err.Error(), "no meter heard") {
-		t.Fatalf("Run = %v, want a watchdog error", err)
+	waitFor(t, "watchdog restarts past the backoff schedule", func() bool { return src.runs() >= len(p.Backoff)+3 })
+	select {
+	case err := <-c.done:
+		t.Fatalf("Run gave up: %v", err)
+	default:
 	}
 }
 

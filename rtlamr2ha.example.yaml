@@ -9,8 +9,9 @@
 # general.rtltcp_host from rtlamr2mqtt are ignored.
 
 general:
-  # Seconds to pause after every configured meter has reported. The receiver
-  # is closed while paused. 0 = read continuously.
+  # Seconds to pause after every configured meter has reported (or after 5
+  # minutes of listening, if some meter is not heard). The receiver is closed
+  # while paused. 0 = read continuously.
   sleep_for: 0
   # Restart the receiver if nothing is received for this many seconds.
   # 0 = disabled.

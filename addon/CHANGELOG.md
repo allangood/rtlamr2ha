@@ -14,6 +14,13 @@ First release of rtlamr2ha, the single-program successor of rtlamr2mqtt.
 - New `gain` option. `custom_parameters` and `rtltcp_host` were removed: radio settings are
   derived from the configured meters.
 - `expire_after` meters are refreshed, so unchanged meters do not turn unavailable.
-- The receiver restarts when it stops delivering data, and the add-on stops cleanly if the
-  dongle is wedged.
+- The receiver restarts when it stops delivering data and keeps retrying, so it recovers by
+  itself when the dongle is replugged. The add-on does not exit (Home Assistant's watchdog
+  would give up after 10 restarts). It also waits for a dongle that is not plugged in yet, and
+  for the Mosquitto add-on at boot, logging why.
+- With `sleep_for`, a meter that is not heard no longer keeps the receiver on: it sleeps after
+  5 minutes of listening and logs the missing meters.
+- A warning when the CPU is too slow to decode everything the dongle receives.
+- `lastseen` is when the meter was heard, not when the reading was sent, so readings sent
+  after a broker outage do not look fresh.
 - Requires an MQTT 5 broker (the Mosquitto add-on is).
