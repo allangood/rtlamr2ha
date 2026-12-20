@@ -3,12 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -178,7 +179,6 @@ func TestErrors(t *testing.T) {
 	}{
 		{"invalid config", []string{"--config", bad, "--replay", "x"}, 2, "meters[0].protocol"},
 		{"missing config", []string{"--config", filepath.Join(t.TempDir(), "none.yaml")}, 2, "read config"},
-		{"no dongle", []string{"--config", good}, 1, "no RTL-SDR dongle found"},
 		{"stray argument", []string{"--config", good, "extra"}, 2, "unexpected arguments"},
 		{"record seconds", []string{"--config", good, "--record", "x", "--record-seconds", "0"}, 2, "--record-seconds"},
 	}
@@ -299,17 +299,15 @@ func TestRecordLimit(t *testing.T) {
 }
 
 func TestInterruptWhileWaitingForDongleIsClean(t *testing.T) {
-	if _, err := usb.ListDevices(); errors.Is(err, usb.ErrNotSupported) {
-		t.Skip("cgo-free build: no USB to wait for")
-	}
 	cfg := writeConfig(t, "c.yaml", "general: {listen_mode: true}\n")
+	none := func() ([]usb.DeviceInfo, error) { return nil, nil }
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan int, 1)
 	var stderr bytes.Buffer
 	go func() {
-		done <- run(ctx, []string{"--config", cfg}, &bytes.Buffer{}, &stderr, env{USBWait: time.Minute})
+		done <- run(ctx, []string{"--config", cfg}, &bytes.Buffer{}, &stderr, env{ListDevices: none})
 	}()
-	time.Sleep(200 * time.Millisecond) // waiting for the dongle
+	time.Sleep(200 * time.Millisecond) // waiting for the dongle, which never comes
 	cancel()
 	select {
 	case code := <-done:
@@ -318,5 +316,29 @@ func TestInterruptWhileWaitingForDongleIsClean(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("did not stop")
+	}
+}
+
+func TestWaitsForTheDongleUntilItAppears(t *testing.T) {
+	// No give-up: the dongle is plugged in late (rtlamr2mqtt #441).
+	var calls atomic.Int32
+	list := func() ([]usb.DeviceInfo, error) {
+		if calls.Add(1) < 5 {
+			return nil, nil
+		}
+		return []usb.DeviceInfo{{Index: 0, Name: "fake"}}, nil
+	}
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	e := env{ListDevices: list, USBPoll: time.Millisecond, USBRemind: 2 * time.Millisecond}
+	if err := waitForDongle(context.Background(), 0, e, logger); err != nil {
+		t.Fatalf("waitForDongle = %v", err)
+	}
+	out := logs.String()
+	for _, want := range []string{"level=WARN msg=\"waiting for the RTL-SDR dongle\"",
+		"level=ERROR msg=\"waiting for the RTL-SDR dongle\"", "RTL-SDR found"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("log lacks %s:\n%s", want, out)
+		}
 	}
 }

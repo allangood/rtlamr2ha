@@ -174,6 +174,12 @@ func TestAddonOptionsUseSupervisorBroker(t *testing.T) {
 		},
 	}
 	cfg := mustLoad(t, "options.json", addonOptions, deps)
+	if !cfg.MQTT.FromSupervisor || cfg.MQTT.Host != "" {
+		t.Fatalf("Load must leave the broker to Discover: %+v", cfg.MQTT)
+	}
+	if err := cfg.MQTT.Discover(context.Background(), deps, slog.New(slog.DiscardHandler)); err != nil {
+		t.Fatal(err)
+	}
 
 	m := cfg.MQTT
 	if m.Host != "core-mosquitto" || m.Port != 1883 || m.User != "addons" || m.Password != "pw" || !m.TLSEnabled {
@@ -201,16 +207,50 @@ func TestConfiguredBrokerSkipsSupervisor(t *testing.T) {
 	}
 }
 
-func TestSupervisorFailureIsReported(t *testing.T) {
+func TestSupervisorLookupRetriesAndSaysWhy(t *testing.T) {
+	// At boot the Supervisor or Mosquitto may not be ready: keep asking, and
+	// log the reason (rtlamr2mqtt #482) instead of exiting.
+	calls := 0
 	deps := Deps{
 		Getenv: func(k string) string { return map[string]string{supervisor.TokenEnv: "tok"}[k] },
 		Supervisor: func(context.Context) (supervisor.MQTTService, error) {
-			return supervisor.MQTTService{}, errors.New("No mqtt service available")
+			calls++
+			if calls < 4 {
+				return supervisor.MQTTService{}, errors.New("400 Bad Request: No mqtt service available")
+			}
+			return supervisor.MQTTService{Host: "core-mosquitto", Port: 1883}, nil
 		},
+		SupervisorRetry: []time.Duration{time.Millisecond, 2 * time.Millisecond},
 	}
-	_, err := load(t, "options.json", addonOptions, deps)
-	if err == nil || !strings.Contains(err.Error(), "No mqtt service available") {
-		t.Fatalf("err = %v", err)
+	cfg := mustLoad(t, "options.json", addonOptions, deps)
+	var logs bytes.Buffer
+	if err := cfg.MQTT.Discover(context.Background(), deps, slog.New(slog.NewTextHandler(&logs, nil))); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MQTT.Host != "core-mosquitto" || calls != 4 {
+		t.Fatalf("host %q after %d calls", cfg.MQTT.Host, calls)
+	}
+	out := logs.String()
+	for _, want := range []string{"No mqtt service available", "level=WARN", "level=ERROR", "attempt=3"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("log lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestSupervisorLookupStopsOnCancel(t *testing.T) {
+	deps := Deps{
+		Getenv: func(k string) string { return map[string]string{supervisor.TokenEnv: "tok"}[k] },
+		Supervisor: func(context.Context) (supervisor.MQTTService, error) {
+			return supervisor.MQTTService{}, errors.New("down")
+		},
+		SupervisorRetry: []time.Duration{time.Hour},
+	}
+	cfg := mustLoad(t, "options.json", addonOptions, deps)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := cfg.MQTT.Discover(ctx, deps, slog.New(slog.DiscardHandler)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Discover = %v, want the context error", err)
 	}
 }
 
@@ -246,6 +286,20 @@ meters:
 	}
 }
 
+func TestOldBusDeviceIDWarns(t *testing.T) {
+	cfg := mustLoad(t, "c.yaml", `
+general: {device_id: "003:007"}
+mqtt: {host: h}
+meters: [{id: 1, protocol: scm}]
+`, noSupervisor(t))
+	if cfg.General.DeviceID != 0 {
+		t.Errorf("device_id = %d, want 0", cfg.General.DeviceID)
+	}
+	if len(cfg.Warnings) != 1 || !strings.Contains(cfg.Warnings[0], "bus:device") {
+		t.Errorf("warnings = %q", cfg.Warnings)
+	}
+}
+
 func TestObsoleteAndUnknownKeysWarn(t *testing.T) {
 	cfg := mustLoad(t, "c.yaml", `
 general:
@@ -277,7 +331,7 @@ func TestValidationErrors(t *testing.T) {
 		{"negative watchdog", "general: {watchdog_timeout: -1}\n" + minimalYAML, "general.watchdog_timeout"},
 		{"negative sleep", "general: {sleep_for: -5}\n" + minimalYAML, "general.sleep_for"},
 		{"bad verbosity", "general: {verbosity: loud}\n" + minimalYAML, "general.verbosity"},
-		{"device id string", "general: {device_id: \"001:010\"}\n" + minimalYAML, "general.device_id"},
+		{"device id string", "general: {device_id: \"abc\"}\n" + minimalYAML, "general.device_id"},
 		{"negative device", "general: {device_id: -1}\n" + minimalYAML, "general.device_id"},
 		{"gain too high", "general: {gain: 80}\n" + minimalYAML, "general.gain"},
 		{"bad port", "mqtt: {host: h, port: 70000}\nmeters: [{id: 1, protocol: scm}]", "mqtt.port"},

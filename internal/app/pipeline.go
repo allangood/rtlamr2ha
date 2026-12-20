@@ -41,16 +41,22 @@ type Pipeline struct {
 	Unique bool
 
 	// SleepFor closes the receiver for this long once every meter in Meters
-	// has reported (rtlamr2mqtt's sleep_for). 0 = receive continuously.
+	// has reported, or after MaxListen (rtlamr2mqtt's sleep_for).
+	// 0 = receive continuously.
 	SleepFor time.Duration
+
+	// MaxListen bounds a round when SleepFor is set: the receiver sleeps
+	// after this long even if some meters have not reported, so one meter
+	// that rarely transmits cannot keep it open. 0 = DefaultMaxListen.
+	MaxListen time.Duration
 
 	// Watchdog restarts the receiver when no meter in Meters (any meter in
 	// listen mode) was heard for this long. 0 = off.
 	Watchdog time.Duration
 
-	// Backoff is the wait before each restart after a failed round; after
-	// len(Backoff) consecutive failures Run gives up. nil = DefaultBackoff,
-	// empty = give up on the first failure.
+	// Backoff is the wait before each restart after a failed round. Once the
+	// steps are used up the last one repeats: the receiver is retried
+	// forever. nil = DefaultBackoff, empty = return the first failure.
 	Backoff []time.Duration
 
 	// StopTimeout bounds how long the source may take to stop when told to.
@@ -68,26 +74,36 @@ type Pipeline struct {
 const blockQueue = 16
 
 // DefaultBackoff is rtlamr2mqtt's restart schedule: after a failed round,
-// wait 2 s, then 5, 10, 20, 30; one more failure and Run gives up.
+// wait 2 s, then 5, 10, 20, then every 30 s for as long as it keeps failing.
+//
+// Run never gives up on a failing receiver: exiting would hand recovery to
+// the Home Assistant Supervisor, whose watchdog makes 10 restarts per 30
+// minutes and then leaves the add-on stopped for good
+// (home-assistant/supervisor#7190, rtlamr2mqtt #441 and #482). Retrying
+// in-process recovers by itself once the dongle is replugged.
 var DefaultBackoff = []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second, 20 * time.Second, 30 * time.Second}
+
+// DefaultMaxListen is MaxListen's default: rtlamr2mqtt users got the same
+// bound from rtlamr's -duration=300s.
+const DefaultMaxListen = 5 * time.Minute
 
 // DefaultStopTimeout bounds how long a receiver may take to stop.
 const DefaultStopTimeout = 10 * time.Second
 
 // Run receives in rounds until ctx is cancelled (returns nil), a finite
-// source ends (returns nil once every block is decoded), or the receiver
-// keeps failing (returns an error, so the process exits and its supervisor
-// restarts it). Each round opens the source and closes it again:
+// source ends (returns nil once every block is decoded), or the receiver is
+// wedged (returns an error). Each round opens the source and closes it again:
 //
 //   - With SleepFor, a round ends once every configured meter has
-//     reported; the receiver stays closed for SleepFor.
+//     reported, or after MaxListen; the receiver stays closed for SleepFor.
 //   - With Watchdog, a round ends when no configured meter (any meter in
 //     listen mode) was heard for Watchdog: the receiver is restarted.
 //   - A source error ends the round; it is restarted after Backoff.
 //
-// Watchdog and source failures count; a round in which a meter was heard
-// resets the count. A receiver that does not stop within StopTimeout of
-// being told to is wedged: Run returns an error at once.
+// Watchdog and source failures are retried forever, after the next Backoff
+// step; a round in which a meter was heard starts the schedule again. A
+// receiver that does not stop within StopTimeout of being told to is wedged
+// (a C call that cannot be interrupted): Run returns an error at once.
 //
 // Readings are sent to out; when out is full the oldest queued reading is
 // dropped, so a slow consumer never stalls the receiver. Run does not close
@@ -110,8 +126,14 @@ func (p *Pipeline) Run(ctx context.Context, out chan meter.Reading) error {
 			failures = 0
 		}
 
-		if res.err == nil { // every meter reported: sleep cycle
-			p.Logger.Info("all meters read, receiver closed", slog.Duration("sleep_for", p.SleepFor))
+		if res.err == nil { // sleep cycle
+			if len(res.missing) == 0 {
+				p.Logger.Info("all meters read, receiver closed", slog.Duration("sleep_for", p.SleepFor))
+			} else {
+				p.Logger.Warn("not every meter reported, receiver closed anyway",
+					slog.Any("missing", res.missing), slog.Duration("listened", p.MaxListen),
+					slog.Duration("sleep_for", p.SleepFor))
+			}
 			if !sleep(ctx, p.SleepFor) {
 				return nil
 			}
@@ -119,11 +141,15 @@ func (p *Pipeline) Run(ctx context.Context, out chan meter.Reading) error {
 		}
 
 		failures++
-		if failures > len(p.Backoff) {
-			return fmt.Errorf("receiver failed %d times in a row, giving up: %w", failures, res.err)
+		if len(p.Backoff) == 0 {
+			return res.err
 		}
-		delay := p.Backoff[failures-1]
-		p.Logger.Warn("restarting receiver", slog.Any("reason", res.err),
+		delay := p.Backoff[min(failures, len(p.Backoff))-1]
+		level := slog.LevelWarn
+		if failures > len(p.Backoff) {
+			level = slog.LevelError // still failing after the whole schedule
+		}
+		p.Logger.Log(ctx, level, "restarting receiver", slog.Any("reason", res.err),
 			slog.Int("attempt", failures), slog.Duration("retry_in", delay))
 		if !sleep(ctx, delay) {
 			return nil
@@ -135,8 +161,10 @@ func (p *Pipeline) Run(ctx context.Context, out chan meter.Reading) error {
 type roundResult struct {
 	done  bool  // ctx cancelled or finite source exhausted: stop
 	fatal error // the receiver did not stop: stop with this error
-	err   error // failure (source error or watchdog); nil with !done = all meters seen
+	err   error // failure (source error or watchdog); nil with !done = sleep cycle
 	heard bool  // a wanted meter was heard during the round
+
+	missing []string // sleep cycle after MaxListen: meters not heard
 }
 
 // errQuiet is the watchdog's reason for a restart.
@@ -158,6 +186,13 @@ func (p *Pipeline) round(ctx context.Context, out chan meter.Reading) (res round
 	blocks := make(chan []byte, blockQueue)
 	srcDone := make(chan error, 1)
 	go func() { srcDone <- p.Source.Run(rctx, tuning, p.Decoder.BlockSize(), blocks) }()
+
+	var maxListen <-chan time.Time
+	if p.SleepFor > 0 && len(p.wanted) > 0 {
+		t := time.NewTimer(p.MaxListen)
+		defer t.Stop()
+		maxListen = t.C
+	}
 
 	var watchdog <-chan time.Time
 	var timer *time.Timer
@@ -194,6 +229,13 @@ loop:
 			if decodeBlock(block) {
 				break loop // sleep cycle
 			}
+		case <-maxListen:
+			for _, k := range p.Meters {
+				if !seen[k] {
+					res.missing = append(res.missing, k.Protocol+":"+k.ID)
+				}
+			}
+			break loop // sleep cycle
 		case <-watchdog:
 			res.err = fmt.Errorf("%w for %v", errQuiet, p.Watchdog)
 			break loop
@@ -254,6 +296,9 @@ func (p *Pipeline) init() {
 	}
 	if p.Now == nil {
 		p.Now = time.Now
+	}
+	if p.MaxListen == 0 {
+		p.MaxListen = DefaultMaxListen
 	}
 	if p.Backoff == nil {
 		p.Backoff = DefaultBackoff

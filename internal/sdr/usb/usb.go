@@ -35,8 +35,10 @@ var (
 // Defaults for Source.
 const (
 	DefaultNoSampleTimeout = 5 * time.Second // as rtlamr's read deadline
-	DefaultStopTimeout     = 5 * time.Second
-	chunkQueue             = 64 // USB transfers buffered between callback and Run
+	// DefaultDropReport is how often, at most, dropped samples are logged.
+	DefaultDropReport  = 30 * time.Second
+	DefaultStopTimeout = 5 * time.Second
+	chunkQueue         = 64 // USB transfers buffered between callback and Run
 )
 
 // device is the part of librtlsdr the Source uses.
@@ -59,6 +61,7 @@ type Source struct {
 	DeviceIndex     int           // as enumerated by librtlsdr
 	NoSampleTimeout time.Duration // DefaultNoSampleTimeout when 0
 	StopTimeout     time.Duration // DefaultStopTimeout when 0
+	DropReport      time.Duration // DefaultDropReport when 0
 	Logger          *slog.Logger  // nil: slog.Default()
 
 	open    func(index int) (device, error) // nil: librtlsdr
@@ -83,6 +86,7 @@ func (s *Source) Run(ctx context.Context, tuning sdr.Tuning, blockSize int, out 
 	}
 	noSamples := orDefault(s.NoSampleTimeout, DefaultNoSampleTimeout)
 	stopTimeout := orDefault(s.StopTimeout, DefaultStopTimeout)
+	dropReport := orDefault(s.DropReport, DefaultDropReport)
 
 	dev, err := open(s.DeviceIndex)
 	if err != nil {
@@ -125,6 +129,23 @@ func (s *Source) Run(ctx context.Context, tuning sdr.Tuning, blockSize int, out 
 		}
 	}
 
+	// Drops mean the decoder cannot keep up with the sample rate (a slow
+	// CPU): meters are missed without any other sign (rtlamr2mqtt #415).
+	// The loop only stalls while the decoder is behind, so the check runs
+	// on the next chunk, at most once per dropReport.
+	reported, lastReport := s.dropped.Load(), time.Now()
+	reportDrops := func() {
+		if time.Since(lastReport) < dropReport {
+			return
+		}
+		if n := s.dropped.Load(); n > reported {
+			log.Warn("samples dropped: the decoder cannot keep up with the receiver (CPU too slow or too busy?)",
+				slog.Int64("bytes", n-reported), slog.Duration("in", time.Since(lastReport).Round(time.Second)))
+			reported = n
+		}
+		lastReport = time.Now()
+	}
+
 	timer := time.NewTimer(noSamples)
 	defer timer.Stop()
 	block := make([]byte, 0, blockSize)
@@ -142,6 +163,7 @@ func (s *Source) Run(ctx context.Context, tuning sdr.Tuning, blockSize int, out 
 			return fmt.Errorf("RTL-SDR read failed (dongle unplugged?): %w", err)
 		case c := <-chunks:
 			timer.Reset(noSamples)
+			reportDrops()
 			for len(c) > 0 {
 				n := min(blockSize-len(block), len(c))
 				block = append(block, c[:n]...)

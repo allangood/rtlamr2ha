@@ -26,7 +26,8 @@ one process. There is no `rtl_tcp` or `rtlamr` underneath to restart.
 
 ```yaml
 general:
-  sleep_for: 60          # pause after every meter has reported (0 = read continuously)
+  sleep_for: 60          # pause after every meter has reported, or after 5 minutes of
+                         # listening (0 = read continuously)
   watchdog_timeout: 0    # restart the receiver after this many seconds without your meters
   verbosity: info        # debug, info, warning, critical or none
   device_id: 0           # which dongle, when several are plugged in
@@ -73,8 +74,15 @@ attributes, and **Last Seen**. A reading that has not changed is not sent again.
   or rtl_tcp.
 - **Nothing is received**: try `listen_mode`. If no meter shows up at all, check the antenna
   and its placement. A few metres closer to the meters can make the difference.
-- The add-on restarts the receiver when it stops delivering data. If that keeps failing, the
-  add-on stops. Enable the add-on **Watchdog** so Home Assistant starts it again.
+- The add-on restarts the receiver when it stops delivering data, and keeps retrying every
+  30 seconds for as long as it fails. It does not exit, so it recovers by itself when the
+  dongle is plugged back in. If it keeps logging `restarting receiver`, unplug and replug the
+  dongle.
+- **"samples dropped: the decoder cannot keep up"**: the CPU is too slow or too busy for the
+  radio. Close other heavy add-ons, or use `sleep_for` so the receiver rests between readings.
+- **"not every meter reported"**: with `sleep_for`, the receiver listens for at most 5 minutes
+  per cycle. The log names the meters it did not hear: check their IDs and protocols, or
+  that they are in range.
 
 To report a decoding problem, a short recording of the radio signal helps a lot. See the
 project README (`--record`).
