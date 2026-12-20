@@ -1,6 +1,6 @@
 # Changelog
 
-## 2026.12.19
+## 2026.12.20
 
 First release of rtlamr2ha, the single-program successor of rtlamr2mqtt.
 
