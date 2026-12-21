@@ -137,6 +137,45 @@ func TestAddonUsesSupervisorBroker(t *testing.T) {
 	}
 }
 
+func TestSupervisorBrokerIsLookedUpAgainOnReconnect(t *testing.T) {
+	// The broker the Supervisor named at startup is gone (Mosquitto
+	// reinstalled or replaced); asking again finds the new one.
+	b := mqtttest.Start(t, "", map[string]string{"addons": "new"})
+	host, port := hostPort(t, b.Addr)
+	var portNum int
+	_, _ = fmt.Sscan(port, &portNum)
+	deadHost, deadPort := hostPort(t, mqtttest.FreeAddr(t))
+	var deadPortNum int
+	_, _ = fmt.Sscan(deadPort, &deadPortNum)
+
+	cfg := writeConfig(t, "options.json", `{
+		"general": {"sleep_for": 0, "verbosity": "info", "listen_mode": false},
+		"mqtt": {"base_topic": "rtlamr"},
+		"meters": [{"id": 70123456, "protocol": "scm+", "name": "water"}]
+	}`)
+	var calls atomic.Int32
+	deps := env{Config: config.Deps{
+		Getenv: func(k string) string { return map[string]string{supervisor.TokenEnv: "tok"}[k] },
+		Supervisor: func(context.Context) (supervisor.MQTTService, error) {
+			if calls.Add(1) == 1 {
+				return supervisor.MQTTService{Host: deadHost, Port: deadPortNum, Username: "addons", Password: "old"}, nil
+			}
+			return supervisor.MQTTService{Host: host, Port: portNum, Username: "addons", Password: "new"}, nil
+		},
+	}}
+	code, _, errOut := runCmd(t, deps, "--config", cfg, "--replay", capture(t), "--symbol-length", "32")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	b.WaitFor(0, 1, mqtttest.Topic("rtlamr/70123456/state"))
+	if !strings.Contains(errOut, "MQTT broker changed") {
+		t.Errorf("broker change not logged:\n%s", errOut)
+	}
+	if strings.Contains(errOut, "=new") || strings.Contains(errOut, "=old") {
+		t.Errorf("password leaked into logs:\n%s", errOut)
+	}
+}
+
 func TestListenModeLogsMetersAndNeedsNoBroker(t *testing.T) {
 	cfg := writeConfig(t, "c.yaml", "general: {listen_mode: true}\n")
 	code, out, errOut := runCmd(t, noEnv, "--config", cfg, "--replay", capture(t), "--symbol-length", "32")

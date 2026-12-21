@@ -18,6 +18,12 @@
 // without this a meter whose value does not change (a water meter at night)
 // would turn "unavailable".
 //
+// When the broker came from the Home Assistant Supervisor (Options.Lookup),
+// the Supervisor is asked again before every reconnection attempt.
+// Reinstalling the Mosquitto add-on gives its "addons" user a new password,
+// and another broker add-on has another host; rtlamr2ha never exits, so
+// without this it would retry the stale broker forever (rtlamr2mqtt PR #485).
+//
 // Readings received while disconnected wait for the reconnection (the
 // pipeline's bounded queue drops the oldest if that takes long).
 package mqtt
@@ -38,6 +44,7 @@ import (
 	"time"
 
 	"github.com/eclipse/paho.golang/autopaho"
+	"github.com/eclipse/paho.golang/packets"
 	"github.com/eclipse/paho.golang/paho"
 
 	"github.com/allangood/rtlamr2ha/internal/config"
@@ -65,7 +72,23 @@ type Options struct {
 	HAOnlineDelay time.Duration // DefaultHAOnlineDelay when 0
 	RetryDelay    time.Duration // between connection attempts; DefaultRetryDelay when 0
 	ClientID      string        // random "rtlamr2ha-xxxxxxxx" when empty
+
+	// Lookup, when set, is asked where the broker is before every
+	// reconnection attempt (not the first connection: Config already holds
+	// a fresh answer). On error the last known broker is tried.
+	Lookup func(context.Context) (Broker, error)
 }
+
+// Broker is where to connect, as the Supervisor reports it.
+type Broker struct {
+	Host           string
+	Port           int
+	User, Password string
+	TLS            bool
+}
+
+// lookupTimeout bounds one Lookup call.
+const lookupTimeout = 10 * time.Second
 
 // Publisher publishes readings and discovery to the broker.
 type Publisher struct {
@@ -74,6 +97,11 @@ type Publisher struct {
 	url    *url.URL
 	tls    *tls.Config
 	meters map[string]config.Meter // by ID
+
+	// Current broker, replaced by Lookup; read by autopaho's goroutine.
+	broker        atomic.Pointer[Broker]
+	dialed        atomic.Bool // the first connection attempt happened
+	lookupFailing atomic.Bool // the last Lookup failed (logged once per streak)
 
 	// Connection state from autopaho callbacks. All publishing happens on
 	// Run's goroutine, which announces each new connection (generation)
@@ -131,6 +159,8 @@ func New(opts Options) (*Publisher, error) {
 	for _, m := range opts.Meters {
 		p.meters[m.ID] = m
 	}
+	c := opts.Config
+	p.broker.Store(&Broker{Host: c.Host, Port: c.Port, User: c.User, Password: c.Password, TLS: c.TLSEnabled})
 	return p, nil
 }
 
@@ -144,7 +174,7 @@ func (p *Publisher) Run(ctx context.Context, readings <-chan meter.Reading) erro
 	connCtx, stopConn := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopConn()
 
-	cm, err := autopaho.NewConnection(connCtx, autopaho.ClientConfig{
+	cc := autopaho.ClientConfig{
 		ServerUrls:                    []*url.URL{p.url},
 		TlsCfg:                        p.tls,
 		KeepAlive:                     keepAlive,
@@ -169,7 +199,7 @@ func (p *Publisher) Run(ctx context.Context, readings <-chan meter.Reading) erro
 			return true
 		},
 		OnConnectError: func(err error) {
-			p.log.Warn("cannot connect to MQTT broker", slog.String("broker", p.url.Host),
+			p.log.Warn("cannot connect to MQTT broker", slog.String("broker", p.addr()),
 				slog.Any("error", err), slog.Duration("retry_in", p.opts.RetryDelay))
 		},
 		ClientConfig: paho.ClientConfig{
@@ -187,7 +217,19 @@ func (p *Publisher) Run(ctx context.Context, readings <-chan meter.Reading) erro
 				},
 			},
 		},
-	})
+	}
+	if p.opts.Lookup != nil {
+		// The broker can change between attempts: dial it and log in
+		// with whatever the last lookup returned.
+		cc.AttemptConnection = p.dial
+		cc.ConnectPacketBuilder = func(cp *paho.Connect, _ *url.URL) (*paho.Connect, error) {
+			b := p.broker.Load()
+			cp.Username, cp.UsernameFlag = b.User, b.User != ""
+			cp.Password, cp.PasswordFlag = []byte(b.Password), b.Password != ""
+			return cp, nil
+		}
+	}
+	cm, err := autopaho.NewConnection(connCtx, cc)
 	if err != nil {
 		return fmt.Errorf("mqtt: %w", err)
 	}
@@ -274,7 +316,7 @@ func (p *Publisher) waitAnnounced(ctx context.Context) bool {
 
 // onConnect runs once per (re)connection.
 func (p *Publisher) onConnect(ctx context.Context) {
-	p.log.Info("connected to MQTT broker", slog.String("broker", p.url.Host))
+	p.log.Info("connected to MQTT broker", slog.String("broker", p.addr()))
 	p.announce(ctx)
 	sctx, cancel := context.WithTimeout(ctx, publishTimeout)
 	defer cancel()
@@ -420,6 +462,60 @@ func (p *Publisher) terminateConnectionForTest() {
 		time.Sleep(time.Millisecond)
 	}
 	p.cmShared.Load().TerminateConnectionForTest()
+}
+
+// addr is the current broker's host:port.
+func (p *Publisher) addr() string {
+	b := p.broker.Load()
+	return net.JoinHostPort(b.Host, strconv.Itoa(b.Port))
+}
+
+// dial is autopaho's AttemptConnection when Lookup is set: it asks where
+// the broker is (except before the first attempt), then connects there.
+func (p *Publisher) dial(ctx context.Context, _ autopaho.ClientConfig, _ *url.URL) (net.Conn, error) {
+	if p.dialed.Swap(true) {
+		p.relookup(ctx)
+	}
+	b := p.broker.Load()
+	addr := net.JoinHostPort(b.Host, strconv.Itoa(b.Port))
+	if !b.TLS {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", addr)
+	}
+	cfg := p.tls
+	if cfg == nil {
+		cfg = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	d := tls.Dialer{Config: cfg}
+	conn, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	return packets.NewThreadSafeConn(conn), nil // as autopaho does for TLS
+}
+
+// relookup asks Lookup where the broker is now. A failure keeps the last
+// known broker: the Supervisor may be restarting too.
+func (p *Publisher) relookup(ctx context.Context) {
+	lctx, cancel := context.WithTimeout(ctx, lookupTimeout)
+	defer cancel()
+	b, err := p.opts.Lookup(lctx)
+	if err != nil {
+		if !p.lookupFailing.Swap(true) {
+			p.log.Warn("cannot get the MQTT broker from the Supervisor; trying the last known one",
+				slog.String("broker", p.addr()), slog.Any("error", err))
+		}
+		return
+	}
+	p.lookupFailing.Store(false)
+	cur := p.broker.Load()
+	if b == *cur {
+		return
+	}
+	p.log.Info("MQTT broker changed (Supervisor)", slog.String("broker", net.JoinHostPort(b.Host, strconv.Itoa(b.Port))),
+		slog.String("was", p.addr()), slog.Bool("credentials_changed", b.User != cur.User || b.Password != cur.Password),
+		slog.Bool("tls", b.TLS))
+	p.broker.Store(&b)
 }
 
 // signal sends to a 1-buffered channel without blocking.

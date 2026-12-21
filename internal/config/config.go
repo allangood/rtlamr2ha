@@ -340,6 +340,24 @@ func (p *parser) resolveBroker(c *MQTT, deps Deps) {
 	c.FromSupervisor = true
 }
 
+// SupervisorLookup returns the Supervisor's broker lookup when the broker
+// comes from the Supervisor (FromSupervisor), nil otherwise. The publisher
+// asks it again before reconnecting: a reinstalled Mosquitto add-on has a
+// new password.
+func (c *MQTT) SupervisorLookup(deps Deps) func(context.Context) (supervisor.MQTTService, error) {
+	if !c.FromSupervisor {
+		return nil
+	}
+	if deps.Supervisor != nil {
+		return deps.Supervisor
+	}
+	getenv := deps.Getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	return (&supervisor.Client{Token: getenv(supervisor.TokenEnv)}).MQTT
+}
+
 // Discover gets the broker from the Home Assistant Supervisor when
 // FromSupervisor is set. It retries until it succeeds or ctx ends, logging
 // why each attempt failed. It never gives up: at boot the Supervisor or the
@@ -350,13 +368,7 @@ func (c *MQTT) Discover(ctx context.Context, deps Deps, logger *slog.Logger) err
 	if !c.FromSupervisor || c.Host != "" {
 		return nil
 	}
-	if deps.Getenv == nil {
-		deps.Getenv = os.Getenv
-	}
-	lookup := deps.Supervisor
-	if lookup == nil {
-		lookup = (&supervisor.Client{Token: deps.Getenv(supervisor.TokenEnv)}).MQTT
-	}
+	lookup := c.SupervisorLookup(deps)
 	retry := deps.SupervisorRetry
 	if retry == nil {
 		retry = DefaultSupervisorRetry

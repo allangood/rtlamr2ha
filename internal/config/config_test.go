@@ -193,6 +193,30 @@ func TestAddonOptionsUseSupervisorBroker(t *testing.T) {
 	}
 }
 
+func TestSupervisorLookupOnlyForSupervisorBroker(t *testing.T) {
+	// The publisher asks again before reconnecting (rtlamr2mqtt PR #485),
+	// but only when the broker came from the Supervisor.
+	deps := Deps{
+		Getenv: func(k string) string { return map[string]string{supervisor.TokenEnv: "tok"}[k] },
+		Supervisor: func(context.Context) (supervisor.MQTTService, error) {
+			return supervisor.MQTTService{Host: "core-mosquitto", Port: 1883, Username: "addons", Password: "new"}, nil
+		},
+	}
+	cfg := mustLoad(t, "options.json", addonOptions, deps)
+	lookup := cfg.MQTT.SupervisorLookup(deps)
+	if lookup == nil {
+		t.Fatal("no lookup for a Supervisor broker")
+	}
+	if svc, err := lookup(context.Background()); err != nil || svc.Password != "new" {
+		t.Errorf("lookup = %+v, %v", svc, err)
+	}
+
+	own := mustLoad(t, "c.yaml", minimalYAML, deps)
+	if own.MQTT.SupervisorLookup(deps) != nil {
+		t.Error("lookup for a configured broker")
+	}
+}
+
 func TestConfiguredBrokerSkipsSupervisor(t *testing.T) {
 	deps := noSupervisor(t)
 	deps.Getenv = func(k string) string {
