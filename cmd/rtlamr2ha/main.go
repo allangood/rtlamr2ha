@@ -221,7 +221,14 @@ func serve(ctx context.Context, cfg *config.Config, opts options, logger *slog.L
 		return listenMode(ctx, p, readings, logger)
 	}
 
-	pub, err := mqtt.New(mqtt.Options{Config: cfg.MQTT, Meters: cfg.Meters, Version: version, Logger: logger})
+	popts := mqtt.Options{Config: cfg.MQTT, Meters: cfg.Meters, Version: version, Logger: logger}
+	if lookup := cfg.MQTT.SupervisorLookup(e.Config); lookup != nil {
+		popts.Lookup = func(ctx context.Context) (mqtt.Broker, error) {
+			svc, err := lookup(ctx)
+			return mqtt.Broker{Host: svc.Host, Port: svc.Port, User: svc.Username, Password: svc.Password, TLS: svc.SSL}, err
+		}
+	}
+	pub, err := mqtt.New(popts)
 	if err != nil {
 		return err
 	}

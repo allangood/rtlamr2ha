@@ -312,6 +312,11 @@ YAML files load unchanged. Rules:
   marks `MQTT.FromSupervisor`; `MQTT.Discover` asks after the logger exists, **retries
   forever** (2, 5, 10, then every 30 s) and logs the Supervisor's reason on each failure. At
   boot the Supervisor or the Mosquitto add-on may come up after us (sibling #482).
+  The publisher then **asks again before every reconnection attempt** (`mqtt.Options.Lookup`,
+  `MQTT.SupervisorLookup`), so a reinstalled Mosquitto (new `addons` password: it lives in the
+  add-on's `/data/system_user.json`) or a replacement broker add-on (new host) is picked up. A
+  failed lookup keeps the last known broker. Without this, never exiting would mean retrying a
+  stale broker forever (sibling PR #485).
 - Meter IDs are **strings** internally, even though the config holds them as ints.
 - Validate at startup and fail fast with a clear message: no meters and no listen mode,
   unknown protocol, negative watchdog, TLS files that do not exist.
@@ -349,6 +354,7 @@ Checked on 2026-12-20. Open issues first, then closed ones that still apply to a
 | Sibling issue | What went wrong there | rtlamr2ha |
 |---|---|---|
 | #482 | Supervisor broker lookup failed silently; the add-on exited and stayed down | `MQTT.Discover` logs the reason and retries forever |
+| PR #485 | Broker looked up only at startup: a reinstalled or replaced broker add-on was never found again | The publisher asks the Supervisor again before every reconnection attempt |
 | #481 | `lastseen` was the publish time, so readings queued during a broker outage looked fresh | `lastseen` is the decode time (`Reading.Time`); the `expire_after` refresh re-sends the stored payload, unchanged |
 | #445, #252 | Sleep only after *every* meter reported; one rare meter kept the receiver on | `MaxListen` caps a round at 5 minutes and logs the missing meters |
 | #441, #436 | USB stream stalls; the libusb reset does not clear it; the add-on ends up stopped | Never exits on receiver failure, retries every 30 s; waits for a missing dongle indefinitely |
@@ -586,6 +592,8 @@ Every increment is its own PR, merged when CI is green.
   CI also caught a race in `usb.Source`: when the read failed, `select` could pick the error
   over chunks already queued and drop real samples. Those chunks are now handed on first.
 - #15: release 2026.12.21 with #14, so the user's test HA shows the new log lines.
+- #16: from sibling PR #485: the publisher asks the Supervisor for the broker again before
+  every reconnection attempt (the new password after a Mosquitto reinstall, or a new host).
 
 **Next (needs the user or hardware):**
 1. **Real meter captures come from users.** The dev machine has a dongle but **no compatible

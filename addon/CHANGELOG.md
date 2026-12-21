@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- With the broker from the Supervisor (no `mqtt.host`), the add-on asks the Supervisor again
+  before each reconnection. A reinstalled Mosquitto add-on (new password) or a different
+  broker add-on is found without restarting this add-on.
+
 ## 2026.12.21
 
 - The log shows `receiving samples` once the dongle streams, so a working receiver with no
