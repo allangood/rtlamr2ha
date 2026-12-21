@@ -81,12 +81,9 @@ func (b *Broker) Restart(users map[string]string) {
 			b.t.Fatal(err)
 		}
 	}
-	if err := srv.AddListener(listeners.NewTCP(listeners.Config{ID: "tcp", Address: b.Addr})); err != nil {
-		b.t.Fatal(err)
-	}
-	if err := srv.Serve(); err != nil {
-		b.t.Fatal(err)
-	}
+	// Record before listening: a client that connects the moment the
+	// listener opens (a publisher retrying every few ms) publishes discovery
+	// at once, which a later subscription would miss.
 	err := srv.Subscribe("#", 1, func(_ *mochi.Client, _ packets.Subscription, pk packets.Packet) {
 		// mochi's inline client also sees its own $SYS statistics, which a
 		// real "#" subscriber would not (MQTT 4.7.2). Ignore them.
@@ -99,6 +96,12 @@ func (b *Broker) Restart(users map[string]string) {
 		b.mu.Unlock()
 	})
 	if err != nil {
+		b.t.Fatal(err)
+	}
+	if err := srv.AddListener(listeners.NewTCP(listeners.Config{ID: "tcp", Address: b.Addr})); err != nil {
+		b.t.Fatal(err)
+	}
+	if err := srv.Serve(); err != nil {
 		b.t.Fatal(err)
 	}
 	b.mu.Lock()

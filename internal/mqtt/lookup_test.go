@@ -58,7 +58,16 @@ func TestReinstalledBrokerWithNewPasswordIsFound(t *testing.T) {
 	sup.set(brokerAt(t, b.Addr, "addons", "old"), nil)
 	cfg := mqttConfig(b.Addr)
 	cfg.User, cfg.Password = "addons", "old"
-	start(t, cfg, meters, func(o *Options) { o.Lookup = sup.lookup })
+	var logs syncBuffer
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("publisher log:\n%s", logs.String())
+		}
+	})
+	start(t, cfg, meters, func(o *Options) {
+		o.Lookup = sup.lookup
+		o.Logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	})
 	b.WaitFor(0, 1, mqtttest.Payload("rtlamr/status", "online"))
 
 	b.Kill()
