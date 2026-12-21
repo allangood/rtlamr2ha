@@ -290,6 +290,10 @@ to rtlamr2ha. `unique_id`s and `identifiers` must not change.
 - mochi v2.7.9 (test broker only) can deadlock in `Server.Close` while a client is
   disconnecting (recursive `RLock` in `Clients.GetByListener`). `mqtttest.Broker.Stop` waits for
   disconnects first and puts a deadline on `Close`.
+- `mqtttest.Broker` installs its recording subscription **before** it starts listening. A
+  publisher that reconnects every few ms can connect the moment the listener opens and
+  publish discovery at once; a subscription made after `Serve` missed it (a flaky
+  `TestReinstalledBrokerWithNewPasswordIsFound` in CI).
 - These tests are timing-based. Before merging changes to `internal/mqtt`, run them repeatedly
   under the race detector: `go test -race -count=20 ./internal/mqtt/`.
 
