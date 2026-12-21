@@ -598,6 +598,7 @@ Every increment is its own PR, merged when CI is green.
 - #15: release 2026.12.21 with #14, so the user's test HA shows the new log lines.
 - #16: from sibling PR #485: the publisher asks the Supervisor for the broker again before
   every reconnection attempt (the new password after a Mosquitto reinstall, or a new host).
+- #17: release 2026.12.22 with #16.
 
 **Next (needs the user or hardware):**
 1. **Real meter captures come from users.** The dev machine has a dongle but **no compatible

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2026.12.22
 
 - With the broker from the Supervisor (no `mqtt.host`), the add-on asks the Supervisor again
   before each reconnection. A reinstalled Mosquitto add-on (new password) or a different
